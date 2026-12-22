@@ -1,5 +1,4 @@
 import { getCurrentCreator } from "../../../lib/auth";
-import { authorizeMixtapeRequest } from "../../../lib/mixtape-write";
 import { createMix, listMixes, seedMixes, type MixListFilter } from "../../../lib/mixtapes";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +23,10 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const ctx = await authorizeMixtapeRequest(request);
+    const creator = await getCurrentCreator();
+    if (!creator) {
+      return Response.json({ error: "Sign in to create a playlist." }, { status: 401 });
+    }
     const body = await request.json().catch(() => null);
     const title = typeof body?.title === "string" ? body.title.trim() : "";
 
@@ -32,11 +34,10 @@ export async function POST(request: Request) {
       return Response.json({ error: "Title is required." }, { status: 400 });
     }
 
-    const creatorId = ctx.viewerCreatorId ?? body?.creatorId ?? null;
     const mix = await createMix({
       ...body,
       title,
-      creatorId: typeof creatorId === "number" ? creatorId : null
+      creatorId: creator.id
     });
     return Response.json({ mix }, { status: 201 });
   } catch (error) {

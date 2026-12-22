@@ -106,6 +106,7 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
   const [slug, setSlug] = useState(mix?.slug ?? "");
   const [tracks, setTracks] = useState<DraftTrack[]>(source?.tracks?.map(trackToDraft) ?? []);
   const [draft, setDraft] = useState<DraftTrack>(emptyDraft());
+  const draggedTrack = useRef<number | null>(null);
   const [previewTrackIndex, setPreviewTrackIndex] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -173,9 +174,16 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
     setError("");
   }
 
-  function moveTrack(index: number, direction: -1 | 1) {
-    const next = index + direction;
+  function moveTrack(index: number, next: number) {
+    if (index === next || index >= tracks.length) return;
     if (next < 0 || next >= tracks.length) return;
+    setPreviewTrackIndex((active) => {
+      if (active === null) return null;
+      if (active === index) return next;
+      if (index < active && active <= next) return active - 1;
+      if (next <= active && active < index) return active + 1;
+      return active;
+    });
     setTracks((current) => {
       const copy = [...current];
       const [item] = copy.splice(index, 1);
@@ -324,19 +332,36 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
           <p className="eyebrow">Tracks ({tracks.length})</p>
           <ol className="editor-track-list">
             {tracks.map((track, index) => (
-              <li key={`${track.artist}-${track.title}-${index}`}>
-                <span>
-                  {String(index + 1).padStart(2, "0")} {track.title} — {track.artist}
+              <li key={`${track.artist}-${track.title}-${index}`}
+                onDragOver={(event) => {
+                  if (draggedTrack.current !== null) event.preventDefault();
+                }}
+                onDrop={(event) => {
+                  if (draggedTrack.current === null) return;
+                  event.preventDefault();
+                  moveTrack(draggedTrack.current, index);
+                  draggedTrack.current = null;
+                }}
+              >
+                <span draggable title="Drag to reorder"
+                  onDragStart={(event) => {
+                    draggedTrack.current = index;
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", track.title);
+                  }}
+                  onDragEnd={() => { draggedTrack.current = null; }}
+                >
+                  ⠿ {String(index + 1).padStart(2, "0")} {track.title} — {track.artist}
                   {legacyStreamingEditorNote(track) ? ` · ${legacyStreamingEditorNote(track)}` : ""}
                 </span>
                 <span className="editor-track-actions">
                   <button onClick={() => setPreviewTrackIndex(previewTrackIndex === index ? null : index)} type="button">
                     {previewTrackIndex === index ? "Hide" : "Preview"}
                   </button>
-                  <button onClick={() => moveTrack(index, -1)} type="button">
+                  <button aria-label={`Move ${track.title} up`} disabled={index === 0} onClick={() => moveTrack(index, index - 1)} type="button">
                     ↑
                   </button>
-                  <button onClick={() => moveTrack(index, 1)} type="button">
+                  <button aria-label={`Move ${track.title} down`} disabled={index === tracks.length - 1} onClick={() => moveTrack(index, index + 1)} type="button">
                     ↓
                   </button>
                   <button onClick={() => removeTrack(index)} type="button">

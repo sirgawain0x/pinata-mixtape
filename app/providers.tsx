@@ -22,9 +22,9 @@ export function Providers({ children }: Props) {
         walletConnectCloudProjectId: process.env.NEXT_PUBLIC_WC_PROJECT_ID || undefined,
         supportedChains: [base, mainnet, lens],
         appearance: {
-          accentColor: "#e9347a",
-          theme: "light",
-          logo: "/app/mixtape/mark.png",
+          accentColor: "#00f5a0",
+          theme: "dark",
+          logo: "/app/mixtape/mark.svg",
           landingHeader: "Welcome to Mixtape",
           loginMessage: "Your music. Your people. Your next discovery.",
           showWalletLoginFirst: false,

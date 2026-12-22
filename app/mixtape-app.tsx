@@ -776,6 +776,7 @@ export default function MixtapeApp({
                 if (!signedIn) {
                   setCreator(null);
                   setIsSignedIn(false);
+                  router.replace("/");
                   return;
                 }
                 setIsSignedIn(Boolean(signedIn.sessionReady && signedIn.address));
