@@ -3,8 +3,7 @@ import Image from "next/image";
 
 export function MixtapeMark({ small = false }: { small?: boolean }) {
   return <span className={`mt-mark ${small ? "mt-mark-small" : ""}`} aria-hidden="true">
-    <Image src="/app/mixtape/mark.png" width={55} height={45} alt="" />
-    <Image src="/app/mixtape/mark.png" width={55} height={45} alt="" />
+    <Image src="/app/mixtape/mark.svg" width={56} height={28} alt="" unoptimized />
   </span>;
 }
 

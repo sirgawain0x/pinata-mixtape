@@ -1,5 +1,6 @@
 "use client";
 
+import { useLogin, usePrivy } from "@privy-io/react-auth";
 import LensFeed from "./LensFeed";
 
 import Link from "next/link";
@@ -26,6 +27,8 @@ type Props = {
 
 export default function MixtapeHome({ initialMixes, initialCreator, profileCreator, initialStations, allowUnownedEditing }: Props) {
   const router = useRouter();
+  const { login } = useLogin();
+  const { ready, authenticated } = usePrivy();
   const params = useSearchParams();
   const page = params.get("page") ?? "home";
   const selectedMix = initialMixes.find((mix) => mix.id === Number(params.get("mix")));
@@ -44,7 +47,21 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
   const [searching, setSearching] = useState(false);
   const [notice, setNotice] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const mine = page === "me";
+  const signedIn = Boolean(creator);
+  const mine = page === "me" && signedIn;
+  function requestSignIn() {
+    if (!ready || authenticated) {
+      setNotice("Sign-in is loading. Please try again in a moment.");
+      return;
+    }
+    setNotice("");
+    login();
+  }
+
+  function startPlaylist() {
+    if (!creator) return requestSignIn();
+    setAssistantOpen(true);
+  }
   const profile = page === "profile";
   const owner = mine ? creator : profile ? profileCreator : null;
   const mixes = useMemo(() => mine || profile ? initialMixes.filter((mix) => owner && mix.creatorId === owner.id) : initialMixes, [initialMixes, mine, profile, owner]);
@@ -59,7 +76,14 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
   }, [mixes]);
 
   const onAuthChange = useCallback(async (state: { sessionReady: boolean; address: string } | null) => {
-    if (!state?.sessionReady) { if (!state) { setCreator(null); router.refresh(); } return; }
+    if (!state) {
+      setCreator(null);
+      setEditor(null);
+      setAssistantOpen(false);
+      router.refresh();
+      return;
+    }
+    if (!state.sessionReady) return;
     try {
       const response = await fetch("/app/api/creators/me", { cache: "no-store" });
       if (response.ok) { const data = await response.json(); setCreator(data.creator); router.refresh(); }
@@ -68,8 +92,8 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
 
   useEffect(() => { setCreator(initialCreator); }, [initialCreator]);
   useEffect(() => {
-    if (params.get("editor") === "new") setAssistantOpen(true);
-  }, [params]);
+    if (signedIn && params.get("editor") === "new") setAssistantOpen(true);
+  }, [params, signedIn]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -105,20 +129,20 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
       <header className="mt-header">
         <Link href="/" className="mt-brand" aria-label="Creative Mixtape home"><MixtapeMark/><span>MIXTAPE</span></Link>
         <nav className="mt-header-nav" aria-label="Main navigation">
-          <Link href="/?page=me" className={`mt-me ${mine ? "mt-selected" : ""}`} aria-current={mine ? "page" : undefined}>ME</Link>
+          {creator ? <Link href="/?page=me" className={`mt-me ${mine ? "mt-selected" : ""}`} aria-current={mine ? "page" : undefined}>ME</Link> : null}
           <div className="mt-auth"><SignInButton initialCreator={initialCreator ? { address: initialCreator.walletAddress } : null}
-            onChange={onAuthChange} onNewTape={() => setAssistantOpen(true)}/></div>
+            onChange={onAuthChange} onNewTape={startPlaylist}/></div>
           <button type="button" className={`mt-menu-button ${menuOpen ? "mt-selected" : ""}`} aria-expanded={menuOpen} aria-label="Open navigation" onClick={() => setMenuOpen(true)}>☰</button>
         </nav>
       </header>
       <nav className="mt-create-bar" aria-label="Create and explore">
-        <button type="button" onClick={() => setAssistantOpen(true)}><MixtapeIcon name="playlist"/><span>PLAYLIST</span></button>
+        <button type="button" onClick={startPlaylist}><MixtapeIcon name="playlist"/><span>PLAYLIST</span></button>
         <button type="button" aria-haspopup="dialog" aria-expanded={postOpen} onClick={() => setPostOpen(true)}><MixtapeIcon name="post"/><span>POST</span></button>
         <Link href="/?page=tracks" aria-current={page === "tracks" ? "page" : undefined}><MixtapeIcon name="track"/><span>TRACK</span></Link>
       </nav>
       {notice ? <div className="mt-notice" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="Dismiss notification">×</button></div> : null}
       {selectedMix ? <PlaylistDetail key={selectedMix.id} mix={selectedMix} trackIndex={Math.max(0, Number(params.get("track")) || 0)}
-        canEdit={Boolean(creator && selectedMix.creatorId === creator.id || selectedMix.creatorId == null && allowUnownedEditing)} onEdit={() => setEditor({ mix: selectedMix })}/> : <>
+        signedIn={signedIn} canEdit={Boolean(creator && (selectedMix.creatorId === creator.id || (selectedMix.creatorId == null && allowUnownedEditing)))} onEdit={() => setEditor({ mix: selectedMix })}/> : <>
         {mine || profile ? <section className="mt-profile">
           <div className="mt-avatar" aria-hidden="true">{(owner?.displayName || "M").slice(0, 1).toUpperCase()}</div>
           <div><p className="mt-kicker">{mine ? "YOUR CORNER OF MIXTAPE" : "CREATOR PROFILE"}</p>
@@ -127,11 +151,10 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
             {owner ? <p className="mt-profile-stats">{mixes.length} playlists <span>·</span> {tracks.length} tracks</p> : null}
           </div>
           {mine && creator ? <button type="button" onClick={() => setProfileOpen(true)}>Edit profile</button> : null}
-          {mine && !creator ? <p className="mt-note">Sign in above to see and create your playlists.</p> : null}
         </section> : null}
         {page !== "tracks" ? <section className="mt-section mt-playlists" aria-labelledby="playlist-heading">
           <div className="mt-section-heading">
-            {isHome ? <h1 id="playlist-heading">PLAYLISTS</h1> : <h2 id="playlist-heading">{mine ? <em>ME </em> : null}PLAYLISTS</h2>}
+            {isHome ? <h1 id="playlist-heading">PLAYLISTS</h1> : <h2 id="playlist-heading">{mine ? <em>MY </em> : null}PLAYLISTS</h2>}
             {page !== "playlists" ? <Link href={mine ? "/?page=me&all=1" : "/?page=playlists"}>{isHome ? "See all" : "View all ↗"}</Link> : <span>{mixes.length} in rotation</span>}
           </div>
           <div className={page === "playlists" || params.get("all") === "1" ? "mt-playlist-grid" : "mt-playlist-rail"}>
@@ -140,13 +163,13 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
               <span className="mt-card-top"><strong>{mix.title}</strong><small>{mix.genre || mix.vibe || "Mixtape"}</small></span>
               <span className="mt-card-bottom"><span>{mix.creators?.join(" / ") || mix.djPersona || "Creative Mixtape"}</span><span>{mix.tracks.length} tracks <b>↗</b></span></span>
             </Link>)}
-            {!profile && mixes.length > 0 ? <button type="button" className="mt-playlist-card mt-create-card" onClick={() => setAssistantOpen(true)}><MixtapeIcon name="playlist"/><strong>Your next mix</strong><span>Create a playlist ＋</span></button> : null}
-            {!mixes.length ? <div className="mt-empty"><h3>{mine ? "Your next favorite mix starts here." : "No playlists yet."}</h3><p>Create a playlist and give it your own spin.</p><button type="button" onClick={() => setAssistantOpen(true)}>Create a playlist ＋</button></div> : null}
+            {!profile && mixes.length > 0 ? <button type="button" className="mt-playlist-card mt-create-card" onClick={startPlaylist}><MixtapeIcon name="playlist"/><strong>Your next mix</strong><span>Create a playlist ＋</span></button> : null}
+            {!mixes.length ? <div className="mt-empty"><h3>{mine ? "Your next favorite mix starts here." : "No playlists yet."}</h3><p>Create a playlist and give it your own spin.</p><button type="button" onClick={startPlaylist}>Create a playlist ＋</button></div> : null}
           </div>
         </section> : null}
         <button className="mt-search-trigger" type="button" aria-haspopup="dialog" onClick={openSearch}><MixtapeIcon name="search"/><span>{isHome ? "Search" : "Search playlists, artists, tracks"}</span><MixtapeIcon name="arrow"/></button>
         <section className="mt-section" aria-labelledby="track-heading">
-          <div className="mt-section-heading"><h2 id="track-heading">{mine ? <em>ME </em> : null}TRACKS</h2>
+          <div className="mt-section-heading"><h2 id="track-heading">{mine ? <em>MY </em> : null}TRACKS</h2>
             {isHome && tracks.length ? <Link href="/?page=tracks">View all</Link> : <span>{tracks.length} discoveries</span>}
           </div>
           <div className="mt-song-grid">{(page === "tracks" ? tracks : tracks.slice(0, 6)).map(({ track, mix, index }) => <Link key={track.songId ?? `${mix.id}-${index}`} className="mt-song-tile" href={`/?mix=${mix.id}&track=${index}`}>
@@ -156,14 +179,14 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
         </section>
         {isHome ? feed : null}
         {page !== "tracks" ? <>
-          <section className="mt-section" id="on-air" aria-labelledby="on-air-heading"><div className="mt-section-heading"><h2 id="on-air-heading">ON AIR</h2><Link href="/dashboard">Host a station ↗</Link></div>
+          <section className="mt-section" id="on-air" aria-labelledby="on-air-heading"><div className="mt-section-heading"><h2 id="on-air-heading">ON AIR</h2>{creator ? <Link href="/dashboard">Host a station ↗</Link> : null}</div>
             <div className="mt-station-grid">{initialStations.filter((station) => !mine && !profile || station.creatorId === owner?.id).map((station) => <Link key={station.id} href={`/s/${station.handle}`} className="mt-station-card"><MixtapeIcon name="live"/><span><strong>{station.name}</strong><small>{station.tagline || `@${station.handle}`}</small></span><span>Listen ↗</span></Link>)}</div>
             {!initialStations.filter((station) => !mine && !profile || station.creatorId === owner?.id).length ? <p className="mt-empty-copy">The airwaves are open. Create a station to start broadcasting.</p> : null}
           </section>
         </> : null}
       </>}
       {isHome ? null : feed}
-      <footer className="mt-footer"><MixtapeMark small/><span>Made for the love of the mix.</span><Link href="/dashboard">Creator studio ↗</Link></footer>
+      <footer className="mt-footer"><MixtapeMark small/><span>Made for the love of the mix.</span>{creator ? <Link href="/dashboard">Creator studio ↗</Link> : null}</footer>
     </div>
     {isHome ? <div className="mt-home-dock">
       {featuredTrack ? <Link className="mt-featured-track" href={`/?mix=${featuredTrack.mix.id}&track=${featuredTrack.index}`}
@@ -175,17 +198,17 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
       <nav className="mt-home-nav" aria-label="Mixtape">
         <Link href="/" aria-current="page">Home</Link>
         <button type="button" aria-haspopup="dialog" onClick={openSearch}>Discover</button>
-        <button type="button" className="mt-home-create" aria-label="Create a playlist" aria-haspopup="dialog" onClick={() => setAssistantOpen(true)}>+</button>
+        <button type="button" className="mt-home-create" aria-label="Create a playlist" aria-haspopup="dialog" onClick={startPlaylist}>+</button>
         <a href="#on-air">Live</a>
-        <Link href="/?page=me">Library</Link>
+        {creator ? <Link href="/?page=me">Library</Link> : <button type="button" onClick={requestSignIn}>Sign in</button>}
       </nav>
     </div> : null}
-    {editor ? <MixtapeEditor mix={editor.mix} initialDraft={editor.draft} onClose={() => setEditor(null)} onSaved={saved}/> : null}
-    {assistantOpen ? <PlaylistAssistant signedIn={Boolean(creator)} onClose={() => setAssistantOpen(false)} onReview={(draft) => { setAssistantOpen(false); setEditor({ mix: null, draft }); }} onForm={() => { setAssistantOpen(false); setEditor({ mix: null }); }}/> : null}
+    {creator && editor ? <MixtapeEditor mix={editor.mix} initialDraft={editor.draft} onClose={() => setEditor(null)} onSaved={saved}/> : null}
+    {creator && assistantOpen ? <PlaylistAssistant signedIn onClose={() => setAssistantOpen(false)} onReview={(draft) => { setAssistantOpen(false); setEditor({ mix: null, draft }); }} onForm={() => { setAssistantOpen(false); setEditor({ mix: null }); }}/> : null}
     {postOpen ? <PostComposer mixes={initialMixes} initialMixId={selectedMix?.isPublic ? selectedMix.id : undefined} onClose={() => { setPostOpen(false); setPostRefresh((value) => value + 1); }}/> : null}
     {profileOpen && creator ? <ProfileEditor creator={creator} onClose={() => setProfileOpen(false)} onSaved={(next) => { setCreator(next); router.refresh(); }}/>: null}
     {menuOpen ? <DesignDialog title="Explore Mixtape" onClose={() => setMenuOpen(false)}><nav className="mt-menu-links" aria-label="Explore">
-      {[{ href: "/", label: "Home" }, { href: "/?page=me", label: "My page" }, { href: "/?page=playlists", label: "Playlists" }, { href: "/?page=tracks", label: "Tracks" }, { href: "/dashboard", label: "Creator studio" }].map((item) => <Link key={item.href} href={item.href} onClick={() => setMenuOpen(false)}>{item.label} ↗</Link>)}
+      {[{ href: "/", label: "Home" }, { href: "/?page=me", label: "My page", private: true }, { href: "/?page=playlists", label: "Playlists" }, { href: "/?page=tracks", label: "Tracks" }, { href: "/dashboard", label: "Creator studio", private: true }].filter(item => !item.private || creator).map((item) => <Link key={item.href} href={item.href} onClick={() => setMenuOpen(false)}>{item.label} ↗</Link>)}
     </nav></DesignDialog> : null}
     {searchOpen ? <DesignDialog title="Find your next rotation" className="mt-search-sheet" onClose={() => setSearchOpen(false)}>
       <form className="mt-search-form" onSubmit={(event) => { event.preventDefault(); searchInputRef.current?.focus(); }}>

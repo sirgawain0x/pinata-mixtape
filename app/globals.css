@@ -2205,14 +2205,14 @@ h2 {
    Declared last so it layers over the legacy palette without touching markup.
    ========================================================================== */
 :root {
-  --bg: #0c0d0f;
-  --panel: #1e2025;
+  --bg: #0a0a0a;
+  --panel: #1a1a1a;
   --panel-2: #16181d;
   --line: #292d35;
-  --text: #e4e7eb;
-  --muted: #8c93a5;
-  --mint: #39ff14;
-  --pink: #ff3c00;
+  --text: #ffffff;
+  --muted: #888888;
+  --mint: #00f5a0;
+  --pink: #ff6b35;
   --gold: #ff9d00;
   --blue: #61dafb;
   --shadow: rgba(0, 0, 0, 0.6);
@@ -2224,16 +2224,16 @@ h2 {
   --metal-highlight: linear-gradient(135deg, #484c56 0%, #1e2026 100%);
   --well: #0f1013;
   --well-deep: #08080a;
-  --led-red: #ff3c00;
+  --led-red: #ff6b35;
   --led-red-glow: rgba(255, 60, 0, 0.45);
   --led-amber: #ff9d00;
   --led-amber-glow: rgba(255, 157, 0, 0.45);
-  --led-green: #39ff14;
+  --led-green: #00f5a0;
   --led-green-glow: rgba(57, 255, 20, 0.45);
   --glass-shimmer: linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.03) 50%, rgba(255, 255, 255, 0) 100%);
   --glass-border: rgba(255, 255, 255, 0.12);
-  --font-sans: var(--font-outfit), var(--font-inter), "Trebuchet MS", sans-serif;
-  --font-mono: var(--font-share-tech-mono), "Courier New", monospace;
+  --font-sans: var(--plex), "Trebuchet MS", sans-serif;
+  --font-mono: var(--plex-mono), "Courier New", monospace;
   --font-handwriting: var(--font-reenie-beanie), cursive;
 }
 

@@ -1,8 +1,11 @@
+import { redirect } from "next/navigation";
+import { getCurrentCreator } from "../../../../lib/auth";
 import AdminSongsClient from "./admin-songs-client";
 
 export const dynamic = "force-dynamic";
 
-export default function AdminSongsPage() {
+export default async function AdminSongsPage() {
+  if (!(await getCurrentCreator())) redirect("/");
   return (
     <main className="shell">
       <section className="hero">

@@ -1,3 +1,4 @@
+import { redirect } from "next/navigation";
 import Link from "next/link";
 import { getCurrentCreator } from "../../../../lib/auth";
 import { getStation, listStationSegments } from "../../../../lib/stations";
@@ -10,23 +11,9 @@ type PageProps = { params: Promise<{ id: string }> };
 
 export default async function StationEditorPage({ params }: PageProps) {
   const creator = await getCurrentCreator();
+  if (!creator) redirect("/");
   const { id } = await params;
   const station = await getStation(Number(id));
-
-  if (!creator) {
-    return (
-      <main className="shell">
-        <section className="hero">
-          <div className="hero-copy">
-            <h1>Sign in to edit a station</h1>
-            <p>
-              <Link className="button" href="/dashboard">Go to dashboard</Link>
-            </p>
-          </div>
-        </section>
-      </main>
-    );
-  }
 
   if (!station) {
     return (

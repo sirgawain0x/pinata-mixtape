@@ -11,10 +11,11 @@ import CassettePlayer from "./CassettePlayer";
 import LivepeerSongBridge from "./LivepeerSongBridge";
 import { PlaylistArt } from "./MixtapeIcons";
 
-export default function PlaylistDetail({ mix, trackIndex, canEdit, onEdit }: {
+export default function PlaylistDetail({ mix, trackIndex, canEdit, signedIn, onEdit }: {
   mix: Mix;
   trackIndex: number;
   canEdit: boolean;
+  signedIn: boolean;
   onEdit?: () => void;
 }) {
   const playback = useMixPlayback({
@@ -61,7 +62,7 @@ export default function PlaylistDetail({ mix, trackIndex, canEdit, onEdit }: {
 
   return <section className="mt-album">
     <div className="mt-section-heading"><Link href="/">← All playlists</Link>
-      <Link href={`/?mix=${mix.id}&view=studio`}>Open studio ↗</Link></div>
+      {signedIn ? <Link href={`/?mix=${mix.id}&view=studio`}>Open studio ↗</Link> : null}</div>
     <div className="mt-album-layout">
       <div className="mt-album-deck" ref={playerRef}>
         {playback.currentSourceKind ? (

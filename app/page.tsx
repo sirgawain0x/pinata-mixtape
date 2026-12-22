@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import MixtapeApp from "./mixtape-app";
 import MixtapeHome from "./components/MixtapeHome";
 import { getCurrentCreator } from "../lib/auth";
@@ -17,16 +17,26 @@ export function generateMetadata(): Metadata {
 }
 
 type HomePageProps = {
-  searchParams?: Promise<{ mix?: string; view?: string; song?: string; page?: string; creator?: string }>;
+  searchParams?: Promise<{ mix?: string; editor?: string; view?: string; song?: string; page?: string; creator?: string }>;
 };
 
 export default async function HomePage({ searchParams }: HomePageProps) {
-  await seedMixes();
-  await seedMixMoments();
   const params = searchParams ? await searchParams : undefined;
   const initialSelectedId = params?.mix ? Number(params.mix) : null;
   const creator = await getCurrentCreator();
 
+  if (!creator) {
+    if (params?.page === "me" || params?.editor === "new" || params?.view === "studio" || params?.view === "broadcast") {
+      redirect("/");
+    }
+    if (params?.song) {
+      const songId = Number(params.song);
+      redirect(Number.isSafeInteger(songId) && songId > 0 ? `/songs/${songId}` : "/");
+    }
+  }
+
+  await seedMixes();
+  await seedMixMoments();
   if (params?.view !== "broadcast" && params?.view !== "studio" && !params?.song) {
     const [mixes, stations, profile] = await Promise.all([
       listMixes("", { publicOnly: !creator, viewerCreatorId: creator?.id ?? null }),

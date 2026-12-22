@@ -44,7 +44,7 @@ export default async function PublicMixPage({ params }: PageProps) {
 
   return (
     <MixtapePageFrame>
-      <PlaylistDetail mix={mix} trackIndex={0} canEdit={false} />
+      <PlaylistDetail mix={mix} trackIndex={0} canEdit={false} signedIn={Boolean(creator)} />
     </MixtapePageFrame>
   );
 }
