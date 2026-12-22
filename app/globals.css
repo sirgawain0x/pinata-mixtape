@@ -124,6 +124,8 @@ p {
 }
 
 .hero-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 34px;
   background:
     linear-gradient(180deg, rgba(19, 12, 31, 0.8), rgba(19, 12, 31, 0.9)),
@@ -185,7 +187,7 @@ p {
 h1 {
   margin-bottom: 14px;
   font-family: Georgia, "Times New Roman", serif;
-  font-size: clamp(3.2rem, 8vw, 6.8rem);
+  font-size: clamp(2rem, 8vw, 6.8rem);
   line-height: 0.92;
 }
 
@@ -1033,7 +1035,7 @@ h2 {
 .editor-grid {
   display: grid;
   gap: 10px;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
 }
 
 .editor-tracks {
@@ -3393,3 +3395,21 @@ a:not(:where(#privy-dialog, #privy-dialog *)).mix-card:hover {
 
 /* Match the supported light Privy theme without inheriting the legacy dark controls. */
 #privy-dialog { color-scheme: light; }
+
+.editor-track-list li,
+.editor-track-actions,
+.modal-actions,
+.segment-actions {
+  flex-wrap: wrap;
+}
+.editor-track-actions,
+.editor-add-track,
+.segment-list li > div:first-child {
+  min-width: 0;
+  max-width: 100%;
+}
+.editor-track-list li,
+.segment-list li,
+.station-editor {
+  overflow-wrap: anywhere;
+}
