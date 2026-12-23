@@ -33,6 +33,7 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
   const debounceTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastSearchedQueryRef = useRef("");
+  const inFlightQueryRef = useRef("");
 
   const directVideoId = youtubeVideoId(query.trim());
 
@@ -46,10 +47,11 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
   const runSearch = useCallback(
     async (searchQuery: string) => {
       cancelPendingDebounce();
-      abortRef.current?.abort();
 
       const trimmed = searchQuery.trim();
       if (trimmed.length < 2 || youtubeVideoId(trimmed)) {
+        abortRef.current?.abort();
+        inFlightQueryRef.current = "";
         lastSearchedQueryRef.current = "";
         setResults([]);
         setError("");
@@ -57,9 +59,14 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
         return;
       }
 
+      if (trimmed === inFlightQueryRef.current || trimmed === lastSearchedQueryRef.current) {
+        return;
+      }
+
+      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
-      lastSearchedQueryRef.current = trimmed;
+      inFlightQueryRef.current = trimmed;
       setBusy(true);
       setError("");
       setUnconfigured(false);
@@ -75,6 +82,8 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
         };
         if (controller.signal.aborted) return;
         if (data.configured === false) {
+          inFlightQueryRef.current = "";
+          lastSearchedQueryRef.current = "";
           setUnconfigured(true);
           setResults([]);
           setError(data.error ?? "YouTube search is unavailable right now. Paste a YouTube link directly.");
@@ -83,9 +92,15 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
         if (!response.ok) {
           throw new Error(data.error ?? "YouTube search failed.");
         }
+        inFlightQueryRef.current = "";
+        lastSearchedQueryRef.current = trimmed;
         setResults(data.results ?? []);
       } catch (err) {
-        if (controller.signal.aborted || (err as Error).name === "AbortError") return;
+        if (controller.signal.aborted || (err as Error).name === "AbortError") {
+          if (inFlightQueryRef.current === trimmed) inFlightQueryRef.current = "";
+          return;
+        }
+        inFlightQueryRef.current = "";
         lastSearchedQueryRef.current = "";
         setError((err as Error).message);
         setResults([]);
@@ -101,12 +116,13 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
     cancelPendingDebounce();
     if (trimmed.length < 2 || youtubeVideoId(trimmed)) {
       abortRef.current?.abort();
+      inFlightQueryRef.current = "";
       lastSearchedQueryRef.current = "";
       setResults([]);
       setBusy(false);
       return;
     }
-    if (trimmed === lastSearchedQueryRef.current) return;
+    if (trimmed === inFlightQueryRef.current || trimmed === lastSearchedQueryRef.current) return;
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
       void runSearch(trimmed);
@@ -127,6 +143,7 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
     if (!directVideoId) return;
     cancelPendingDebounce();
     abortRef.current?.abort();
+    inFlightQueryRef.current = "";
     lastSearchedQueryRef.current = "";
     const watchUrl = `https://www.youtube.com/watch?v=${directVideoId}`;
     const match: YoutubeSongMatch = {

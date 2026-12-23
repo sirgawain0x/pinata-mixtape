@@ -223,3 +223,49 @@ test("searchYoutubeSongs parses mocked YouTube search + duration response", asyn
     else delete process.env.YOUTUBE_API_KEY;
   }
 });
+
+test("searchYoutubeSongs surfaces upstream errors and does not cache failed requests", async (t) => {
+  const previous = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = "test-key";
+  let callCount = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL | string) => {
+    callCount += 1;
+    const url = new URL(input);
+    if (callCount === 1) {
+      return Response.json(
+        { error: { code: 403, message: "Quota exceeded", errors: [{ reason: "quotaExceeded" }] } },
+        { status: 403 }
+      );
+    }
+    if (url.pathname.endsWith("/videos")) {
+      return Response.json({
+        items: [{ id: "u7K72X4eo_s", contentDetails: { duration: "PT5M31S" } }],
+      });
+    }
+    return Response.json({
+      items: [
+        {
+          id: { videoId: "u7K72X4eo_s" },
+          snippet: { title: "Massive Attack - Teardrop", channelTitle: "MassiveAttackVEVO" },
+        },
+      ],
+    });
+  });
+  try {
+    const failed = await searchYoutubeSongs("Retry Query", { limit: 2 });
+    assert.equal(failed.configured, true);
+    assert.deepEqual(failed.results, []);
+    assert.deepEqual(failed.upstreamError, { status: 403, reason: "quotaExceeded" });
+    assert.equal(callCount, 1);
+
+    const retried = await searchYoutubeSongs("Retry Query", { limit: 2 });
+    assert.equal(retried.configured, true);
+    assert.equal(retried.upstreamError, undefined);
+    assert.equal(retried.results.length, 1);
+    assert.equal(retried.results[0].videoId, "u7K72X4eo_s");
+    assert.equal(callCount, 3);
+  } finally {
+    if (previous) process.env.YOUTUBE_API_KEY = previous;
+    else delete process.env.YOUTUBE_API_KEY;
+  }
+});

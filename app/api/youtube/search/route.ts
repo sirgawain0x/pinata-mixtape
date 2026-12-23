@@ -42,6 +42,19 @@ export async function GET(request: Request) {
         { status: 503 }
       );
     }
+    if (result.upstreamError) {
+      const status = result.upstreamError.reason === "quotaExceeded" ? 429 : 502;
+      return Response.json(
+        {
+          results: [],
+          configured: true,
+          upstreamStatus: result.upstreamError.status,
+          upstreamReason: result.upstreamError.reason,
+          error: "YouTube search failed upstream. Try again or paste a YouTube URL.",
+        },
+        { status }
+      );
+    }
     return Response.json(result);
   } catch {
     return Response.json(

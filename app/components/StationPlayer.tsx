@@ -54,6 +54,7 @@ export default function StationPlayer({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [stationNotice, setStationNotice] = useState("");
   const [playbackNonce, setPlaybackNonce] = useState(0);
+  const [iframeReloadKey, setIframeReloadKey] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const ytHostRef = useRef<HTMLDivElement>(null);
@@ -139,6 +140,7 @@ export default function StationPlayer({
         only.song?.embedSourceKind === "iframe_allowed" &&
         Boolean(only.song.embedIframeUrl);
       if (isOnlyIframe) {
+        setIframeReloadKey((n) => n + 1);
         setPlaybackNonce((n) => n + 1);
         return;
       }
@@ -539,7 +541,7 @@ export default function StationPlayer({
         ) : null}
         {isMusicIframe && current?.song?.embedIframeUrl ? (
           <iframe
-            key={`embed-${current.id}`}
+            key={`embed-${current.id}-${iframeReloadKey}`}
             allow="encrypted-media; fullscreen"
             className="station-music-embed"
             loading="lazy"

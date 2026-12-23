@@ -109,10 +109,35 @@ export function parseYoutubeTrackTitle(
   };
 }
 
+export type YoutubeUpstreamError = {
+  status: number;
+  reason: string;
+};
+
+async function readYoutubeErrorReason(response: Response): Promise<string> {
+  const body = (await response.json().catch(() => null)) as {
+    error?: {
+      status?: string;
+      errors?: Array<{ reason?: string }>;
+    };
+  } | null;
+  const raw =
+    body?.error?.errors?.[0]?.reason ||
+    body?.error?.status ||
+    `http_${response.status}`;
+  return String(raw)
+    .replace(/[^A-Za-z0-9_.-]/g, "")
+    .slice(0, 64) || `http_${response.status}`;
+}
+
 export async function searchYoutubeSongs(
   query: string,
   options: { limit?: number; signal?: AbortSignal } = {}
-): Promise<{ results: YoutubeSongSearchResult[]; configured: boolean }> {
+): Promise<{
+  results: YoutubeSongSearchResult[];
+  configured: boolean;
+  upstreamError?: YoutubeUpstreamError;
+}> {
   const normalizedQuery = query.trim().replace(/\s+/g, " ").slice(0, 160);
   if (!normalizedQuery) return { results: [], configured: Boolean(readYoutubeApiKey()) };
 
@@ -126,7 +151,9 @@ export async function searchYoutubeSongs(
     return { results: cached.results, configured: true };
   }
 
-  const fetchItems = async (withMusicCategory: boolean): Promise<YoutubeApiItem[]> => {
+  const fetchItems = async (
+    withMusicCategory: boolean
+  ): Promise<{ ok: true; items: YoutubeApiItem[] } | { ok: false; status: number; reason: string }> => {
     const url = new URL(YOUTUBE_SEARCH_URL);
     const params: Record<string, string> = {
       part: "snippet",
@@ -141,14 +168,39 @@ export async function searchYoutubeSongs(
     const timeout = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
     const lookupSignal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     const response = await fetchWithTimeout(url, { signal: lookupSignal }, LOOKUP_TIMEOUT_MS);
-    if (!response.ok) return [];
-    return parseYoutubeSearchResponse(await response.json());
+    if (!response.ok) {
+      const reason = await readYoutubeErrorReason(response);
+      console.error("[youtube-search] upstream error", {
+        status: response.status,
+        reason,
+        withMusicCategory,
+      });
+      return { ok: false, status: response.status, reason };
+    }
+    return { ok: true, items: parseYoutubeSearchResponse(await response.json()) };
   };
 
   try {
-    let items = await fetchItems(true);
+    const first = await fetchItems(true);
+    if (!first.ok) {
+      return {
+        results: [],
+        configured: true,
+        upstreamError: { status: first.status, reason: first.reason },
+      };
+    }
+
+    let items = first.items;
     if (items.length === 0) {
-      items = await fetchItems(false);
+      const second = await fetchItems(false);
+      if (!second.ok) {
+        return {
+          results: [],
+          configured: true,
+          upstreamError: { status: second.status, reason: second.reason },
+        };
+      }
+      items = second.items;
     }
 
     const validItems = items.filter((item) => {
@@ -204,8 +256,16 @@ export async function searchYoutubeSongs(
 
     rememberSearchCache(cacheKey, results);
     return { results, configured: true };
-  } catch {
-    return { results: [], configured: true };
+  } catch (err) {
+    const errName = (err as Error)?.name;
+    const reason =
+      errName === "TimeoutError" || errName === "AbortError" ? "timeout" : "network_error";
+    console.error("[youtube-search] request failed", { reason });
+    return {
+      results: [],
+      configured: true,
+      upstreamError: { status: 502, reason },
+    };
   }
 }
 
