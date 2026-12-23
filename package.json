@@ -34,6 +34,7 @@
     "@lens-protocol/metadata": "^2.1.0",
     "@libsql/client": "^0.15.15",
     "@livepeer/react": "^4.3.6",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@privy-io/alchemy-migration": "^0.0.5",
     "@privy-io/react-auth": "^3.32.2",
     "@privy-io/server-auth": "^1.32.5",
