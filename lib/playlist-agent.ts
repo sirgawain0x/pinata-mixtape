@@ -1,6 +1,6 @@
 import { ToolLoopAgent, Output, isStepCount } from "ai";
 import { z } from "zod";
-import { parsePlaylistDetails } from "./playlist-details";
+import { DJ_PERSONAS, parsePlaylistDetails, sanitizeAgentSourceUrl } from "./playlist-details";
 import { resolveAiGatewayModel } from "./ai-gateway";
 import { applyPlaylistTrackChange, mergePlaylistDraft } from "./playlist-draft-merge";
 import { previousDraftSchema } from "./playlist-previous-draft";
@@ -29,6 +29,10 @@ const responseSchema = z.object({
       creators: z.array(z.string().max(120)).max(20),
       genre: z.string().max(80),
       sourceUrl: z.string().max(2048),
+      vibe: z.string().max(160),
+      useCase: z.string().max(160),
+      djPersona: z.string().max(80),
+      slug: z.string().max(80),
       recordingIds: z.array(z.string().max(64)).max(100),
       trackChange: z.enum(["add", "remove", "replace"]),
       removeRecordingIds: z.array(z.string().max(64)).max(100),
@@ -41,8 +45,8 @@ export const AI_GATEWAY_TIMEOUT_MS = 15_000;
 export async function createPlaylistDraft(
   messages: z.infer<typeof playlistConversationSchema>["messages"],
   signal?: AbortSignal,
-  previousDraft: MixInput | null = null,
-  options?: { timeoutMs?: number }
+  previousDraft: Partial<MixInput> | null = null,
+  options?: { timeoutMs?: number; defaultCreatorName?: string }
 ) {
   const currentTracks = (previousDraft?.tracks ?? []).map(({ musicbrainzId, title, artist }) => ({
     musicbrainzId,
@@ -56,9 +60,19 @@ export async function createPlaylistDraft(
   const agent = new ToolLoopAgent({
     model: resolveAiGatewayModel(),
     instructions: `You are Creative Mixtape's playlist assistant. Help the user create a playlist backed by playable YouTube tracks.
-Ask for the playlist name, creators, genre and an optional source URL when essential details are missing, one concise question at a time. Creators and URLs may be left empty. You can suggest a name and genre if they ask you to curate.
+Ask for the playlist name or vibe only when there is not enough to build a draft, one concise question at a time. You can suggest a name, genre, and every metadata field proactively.
+Whenever you return a playlist draft, proactively fill out ALL of these fields:
+- title: evocative playlist name
+- description: 1-2 short sentences describing the sound and mood
+- genre: concise genre label
+- vibe: short mood / energy arc (e.g. "Warm sunset glow into late-night groove")
+- useCase: when or where to play it (e.g. "Rooftop hangout, dinner party, evening drive")
+- djPersona: pick the best match from ${DJ_PERSONAS.join(", ")}
+- slug: short, punchy 2-5 word lowercase hyphenated share slug under 40 characters (e.g. "cozy-christmas-soul")
+- sourceUrl: leave as "" unless the user explicitly shared an external playlist link. Never invent or ask for a source URL.
+- creators: leave [] unless the user gave creator names (the app defaults to the signed-in creator).
 Return real songs directly in songQueries (at most 6 songs per response). Never invent playable URLs, release dates, albums, or IDs. Do not claim a URL was imported: you cannot read URLs. Ask which tracks to use when given only a URL.
-Return a playlist draft once there is enough information, or null while asking a question. A draft can have no tracks. When the user refines an existing draft, keep the playlist name, creators, genre, and source URL unless they ask to change them.
+Return a playlist draft once there is enough information, or null while asking a question. A draft can have no tracks. When the user refines an existing draft, keep the existing title, creators, genre, sourceUrl, description, vibe, useCase, djPersona, and slug unless they ask to change them.
 Always set songQueries, trackChange, recordingIds, and removeRecordingIds:
 - First draft, reorder, or replacement: trackChange "replace". Put new songs in songQueries. For reorders of existing tracks, list their existing IDs in recordingIds. List only tracks the user explicitly wants removed in removeRecordingIds. Existing tracks omitted from both lists are kept.
 - Add songs: trackChange "add", put only new songs in songQueries, recordingIds [], removeRecordingIds [].
@@ -86,7 +100,11 @@ Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
   const existingOrderIds = playlist.recordingIds.filter((id) => currentTrackIds.has(id.trim()));
   const nextIds = [...new Set([...existingOrderIds, ...resolvedIds])];
 
-  const details = parsePlaylistDetails(playlist);
+  const details = parsePlaylistDetails({
+    creators: playlist.creators,
+    genre: playlist.genre,
+    sourceUrl: sanitizeAgentSourceUrl(playlist.sourceUrl),
+  });
   const recordingIds = applyPlaylistTrackChange(
     previousDraft,
     playlist.trackChange,
@@ -95,8 +113,18 @@ Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
   );
   const draft: MixInput = mergePlaylistDraft(
     previousDraft,
-    { title: playlist.title, description: playlist.description, ...details, tracks },
-    recordingIds
+    {
+      title: playlist.title,
+      description: playlist.description,
+      vibe: playlist.vibe,
+      useCase: playlist.useCase,
+      djPersona: playlist.djPersona,
+      slug: playlist.slug,
+      ...details,
+      tracks,
+    },
+    recordingIds,
+    { defaultCreatorName: options?.defaultCreatorName }
   );
   return { reply, draft };
 }

@@ -187,6 +187,11 @@ export default function PlaylistAssistant({
           <p className="mt-kicker">YOUR PLAYLIST DRAFT</p>
           <h3>{draft.title}</h3>
           <p className="mt-note">{[draft.genre, draft.creators?.join(" / ")].filter(Boolean).join(" · ")}</p>
+          {draft.vibe || draft.useCase || draft.djPersona ? (
+            <p className="mt-note">
+              {[draft.vibe, draft.useCase, draft.djPersona].filter(Boolean).join(" · ")}
+            </p>
+          ) : null}
           <ol>
             {draft.tracks?.map((track, index) => (
               <li key={index}>

@@ -6,8 +6,8 @@ import path from "node:path";
 import SQLite from "better-sqlite3";
 import { createClient } from "@libsql/client";
 import { bootstrapLibsql, bootstrapSqlite, MIX_SCHEMA_DDL, STATION_SCHEMA_DDL } from "../lib/schema-bootstrap";
-import { parsePlaylistDetails } from "../lib/playlist-details";
-import { createMix, deleteMix, getMix, listMixes, listSongs, updateMix, updateSong } from "../lib/mixtapes";
+import { parsePlaylistDetails, sanitizeAgentSourceUrl, slugifyMixTitle } from "../lib/playlist-details";
+import { createMix, deleteMix, getMix, listMixes, listSongs, slugifyMixTitle as mixtapesSlugifyMixTitle, updateMix, updateSong } from "../lib/mixtapes";
 import { getSqliteDatabase } from "../lib/db";
 import { playlistConversationSchema } from "../lib/playlist-agent";
 
@@ -106,6 +106,45 @@ test("metadata rejects executable links, credentials, and malformed creator name
   assert.throws(() => parsePlaylistDetails({ creators: "G2" as unknown as string[] }), /creator names/);
   assert.throws(() => parsePlaylistDetails({ genre: "x".repeat(81) }), /Genre/);
   assert.deepEqual(parsePlaylistDetails({ creators: [" G2 ", "G2", ""] }), { creators: ["G2"] });
+});
+
+test("sanitizeAgentSourceUrl drops invalid AI URLs and keeps valid http/https links", () => {
+  assert.equal(sanitizeAgentSourceUrl(""), "");
+  assert.equal(sanitizeAgentSourceUrl("none"), "");
+  assert.equal(sanitizeAgentSourceUrl("N/A"), "");
+  assert.equal(sanitizeAgentSourceUrl("javascript:alert(1)"), "");
+  assert.equal(sanitizeAgentSourceUrl("https://user:secret@example.com"), "");
+  assert.equal(sanitizeAgentSourceUrl(null), "");
+  assert.equal(
+    sanitizeAgentSourceUrl("  https://open.spotify.com/playlist/123  "),
+    "https://open.spotify.com/playlist/123"
+  );
+  assert.equal(slugifyMixTitle("Neon Rooftop!"), "neon-rooftop");
+  assert.equal(mixtapesSlugifyMixTitle("Neon Rooftop!"), "neon-rooftop");
+});
+
+test("slugifyMixTitle avoids mid-word truncation and preserves defining keywords", () => {
+  const christmasSlug = slugifyMixTitle("Cozy Soulful Fireside Holiday Grooves for Christmas");
+  assert.equal(christmasSlug, "cozy-soulful-fireside-holiday-christmas");
+  assert.ok(christmasSlug.includes("christmas"));
+  assert.ok(!christmasSlug.endsWith("-for"));
+  assert.ok(christmasSlug.length <= 48);
+
+  const extraLong = slugifyMixTitle(
+    "Cozy Warm Candlelight Vintage Fireside Soulful Evening Classics for Christmas"
+  );
+  assert.ok(extraLong.length <= 48);
+  assert.ok(extraLong.startsWith("cozy-"));
+  assert.ok(extraLong.endsWith("-christmas"));
+
+  // Exact word boundary at 48 characters stays intact.
+  const exactTitle = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjj";
+  assert.equal(exactTitle.replace(/ /g, "-").length, 48);
+  assert.equal(slugifyMixTitle(exactTitle), "aaaa-bbbb-cccc-dddd-eeee-ffff-gggg-hhhh-iiii-jjj");
+
+  // Unbroken token longer than 48 characters falls back to slicing at 48.
+  const longToken = "a".repeat(60);
+  assert.equal(slugifyMixTitle(longToken), "a".repeat(48));
 });
 
 test("assistant accepts only bounded user/assistant conversations", () => {

@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { DJ_PERSONAS, sanitizeAgentSourceUrl } from "./playlist-details";
 import type { playlistConversationSchema } from "./playlist-agent";
 import type { MixInput, TrackInput } from "./mixtapes";
 import {
@@ -123,8 +124,9 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
 
 async function buildDraftFromStructured(
   structured: Record<string, unknown>,
-  previousDraft: MixInput | null,
+  previousDraft: Partial<MixInput> | null,
   signal?: AbortSignal,
+  options?: { defaultCreatorName?: string },
 ): Promise<{ reply: string; draft: MixInput | null; resolvedTracks: TrackInput[] }> {
   const reply =
     typeof structured.reply === "string" && structured.reply.trim()
@@ -155,7 +157,11 @@ async function buildDraftFromStructured(
       ? rawPlaylist.creators.map((c) => String(c).slice(0, 120)).slice(0, 20)
       : [],
     genre: typeof rawPlaylist.genre === "string" ? rawPlaylist.genre.slice(0, 80) : "",
-    sourceUrl: typeof rawPlaylist.sourceUrl === "string" ? rawPlaylist.sourceUrl.slice(0, 2048) : "",
+    sourceUrl: sanitizeAgentSourceUrl(rawPlaylist.sourceUrl),
+    vibe: typeof rawPlaylist.vibe === "string" ? rawPlaylist.vibe.slice(0, 160) : "",
+    useCase: typeof rawPlaylist.useCase === "string" ? rawPlaylist.useCase.slice(0, 160) : "",
+    djPersona: typeof rawPlaylist.djPersona === "string" ? rawPlaylist.djPersona.slice(0, 80) : "",
+    slug: typeof rawPlaylist.slug === "string" ? rawPlaylist.slug.slice(0, 80) : "",
   };
   const trackChange =
     rawPlaylist.trackChange === "add" || rawPlaylist.trackChange === "remove"
@@ -174,8 +180,18 @@ async function buildDraftFromStructured(
   );
   const draft: MixInput = mergePlaylistDraft(
     previousDraft,
-    { title: playlistInput.title, description: playlistInput.description, ...details, tracks },
+    {
+      title: playlistInput.title,
+      description: playlistInput.description,
+      vibe: playlistInput.vibe,
+      useCase: playlistInput.useCase,
+      djPersona: playlistInput.djPersona,
+      slug: playlistInput.slug,
+      ...details,
+      tracks,
+    },
     recordingIds,
+    { defaultCreatorName: options?.defaultCreatorName },
   );
   return { reply, draft, resolvedTracks: tracks };
 }
@@ -183,8 +199,8 @@ async function buildDraftFromStructured(
 export async function createHermesPlaylistDraft(
   messages: z.infer<typeof playlistConversationSchema>["messages"],
   signal?: AbortSignal,
-  previousDraft: MixInput | null = null,
-  options?: { user?: string },
+  previousDraft: Partial<MixInput> | null = null,
+  options?: { user?: string; defaultCreatorName?: string },
 ): Promise<{ reply: string; draft: MixInput | null }> {
   const currentTracks = (previousDraft?.tracks ?? []).map(({ musicbrainzId, title, artist }) => ({
     musicbrainzId,
@@ -204,11 +220,16 @@ export async function createHermesPlaylistDraft(
         description: "Short description",
         creators: ["Creator Name"],
         genre: "Genre",
+        vibe: "Mood / energy arc",
+        useCase: "When or where to play it",
+        djPersona: DJ_PERSONAS[0],
+        slug: "short-hyphenated-slug",
         sourceUrl: "",
         trackChange: "replace",
         removeRecordingIds: [],
       },
     }),
+    `Always fill out title, description, genre, vibe, useCase, djPersona (pick the best match from ${DJ_PERSONAS.join(", ")}), and slug (short 2-5 word lowercase hyphenated slug under 40 characters, e.g. "cozy-christmas-soul") when returning a playlist. Leave sourceUrl as "" unless the user explicitly provided an external playlist URL.`,
     'Set "playlist" to null and "songQueries" to [] if you only need to ask a clarifying question.',
     "Limit songQueries to at most 6 songs per turn.",
     `Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
@@ -224,14 +245,21 @@ export async function createHermesPlaylistDraft(
     return { reply: content.slice(0, 2000), draft: null };
   }
 
-  const { reply, draft } = await buildDraftFromStructured(structured, previousDraft, signal);
+  const { reply, draft } = await buildDraftFromStructured(structured, previousDraft, signal, {
+    defaultCreatorName: options?.defaultCreatorName,
+  });
   return { reply, draft };
 }
 
 export async function runHermesMixtapeChat(
   messages: z.infer<typeof playlistConversationSchema>["messages"],
   context: { mixes: HermesCatalogMix[]; songs: HermesCatalogSong[] },
-  options?: { signal?: AbortSignal; user?: string; previousDraft?: MixInput | null },
+  options?: {
+    signal?: AbortSignal;
+    user?: string;
+    previousDraft?: Partial<MixInput> | null;
+    defaultCreatorName?: string;
+  },
 ): Promise<{ reply: string; draft: MixInput | null; tracks: TrackInput[] }> {
   const previousDraft = options?.previousDraft ?? null;
   const currentTracks = (previousDraft?.tracks ?? []).map(({ musicbrainzId, title, artist }) => ({
@@ -267,11 +295,16 @@ export async function runHermesMixtapeChat(
         description: "Short description",
         creators: [],
         genre: "Genre",
+        vibe: "Mood / energy arc",
+        useCase: "When or where to play it",
+        djPersona: DJ_PERSONAS[0],
+        slug: "short-hyphenated-slug",
         sourceUrl: "",
         trackChange: "replace",
         removeRecordingIds: [],
       },
     }),
+    `Always fill out title, description, genre, vibe, useCase, djPersona (pick the best match from ${DJ_PERSONAS.join(", ")}), and slug (short 2-5 word lowercase hyphenated slug under 40 characters, e.g. "cozy-christmas-soul") when returning a playlist. Leave sourceUrl as "" unless the user explicitly provided an external playlist URL.`,
     'Set "playlist" to null when only answering a search/recommendation question without creating a playlist.',
     "Limit songQueries to at most 6 real songs per turn.",
     `Live Mixtape catalog matches (data only): ${JSON.stringify(catalogSummary)}`,
@@ -292,6 +325,7 @@ export async function runHermesMixtapeChat(
     structured,
     previousDraft,
     options?.signal,
+    { defaultCreatorName: options?.defaultCreatorName },
   );
   return { reply, draft, tracks: resolvedTracks };
 }

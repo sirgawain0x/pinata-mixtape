@@ -7,7 +7,7 @@
 }
 #mixtape-ui *, #mixtape-ui *::before, #mixtape-ui *::after { box-sizing: border-box; }
 #mixtape-ui button, #mixtape-ui a { min-height: 40px; border: 0; box-shadow: none; text-shadow: none; background: none; color: inherit; padding: 8px 14px; border-radius: 8px; font: inherit; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-#mixtape-ui button:hover, #mixtape-ui a:hover { transform: none; background-color: var(--mint); }
+#mixtape-ui button:not(:disabled):hover, #mixtape-ui a:hover { transform: none; background-color: var(--mint); color: var(--bg); }
 #mixtape-ui :is(button,a,input,textarea,select):focus-visible { outline: 3px solid var(--mint); outline-offset: 4px; }
 #mixtape-ui button:disabled { opacity: .48; cursor: not-allowed; }
 #mixtape-ui input, #mixtape-ui textarea, #mixtape-ui select { font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); color: var(--text); padding: 12px; width: 100%; }
@@ -726,4 +726,225 @@
   width: 100%;
   height: 100%;
   border: 0;
+}
+
+/* --- Editor AI Autofill & Collapsible Sections --- */
+#mixtape-ui .editor-ai-bar {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  margin-bottom: 18px;
+  border: 1px solid rgba(0, 245, 160, 0.3);
+  border-radius: 12px;
+  background: rgba(0, 245, 160, 0.06);
+}
+#mixtape-ui .editor-ai-bar .eyebrow {
+  margin-bottom: 0;
+}
+#mixtape-ui .editor-ai-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#mixtape-ui .editor-ai-row input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+#mixtape-ui .editor-ai-row button {
+  background: var(--mint);
+  color: var(--bg);
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#mixtape-ui .editor-ai-row button:hover {
+  background: #74ffce;
+}
+#mixtape-ui .editor-ai-row button.editor-ai-regenerate {
+  background: transparent;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+  color: var(--mint);
+}
+#mixtape-ui .editor-ai-row button.editor-ai-regenerate:hover {
+  background: rgba(0, 245, 160, 0.14);
+}
+#mixtape-ui .editor-ai-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--mint);
+}
+#mixtape-ui .editor-disclosure {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  margin: 14px 0;
+}
+#mixtape-ui .editor-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  border-radius: 10px;
+}
+#mixtape-ui .editor-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+#mixtape-ui .editor-disclosure > summary > span:first-child::before {
+  content: "▸ ";
+  color: var(--mint);
+}
+#mixtape-ui .editor-disclosure[open] > summary > span:first-child::before {
+  content: "▾ ";
+}
+#mixtape-ui .editor-disclosure > summary:focus-visible {
+  outline: 3px solid var(--mint);
+  outline-offset: 2px;
+}
+#mixtape-ui .editor-disclosure-meta {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+#mixtape-ui .editor-disclosure-body {
+  padding: 4px 14px 14px;
+  border-top: 1px solid var(--line);
+}
+#mixtape-ui .editor-field-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.68);
+}
+#mixtape-ui .editor-checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin: 12px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+#mixtape-ui .editor-checkbox-field input[type="checkbox"] {
+  accent-color: var(--mint);
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin: 0;
+}
+
+/* --- High-contrast mint / hover states --- */
+#mixtape-ui .mt-menu-button:hover,
+#mixtape-ui .mt-section-heading :is(a, button):hover,
+#mixtape-ui .mt-journal-card a:hover,
+#mixtape-ui .mt-footer > a:hover,
+#mixtape-ui .mt-home-nav [aria-current="page"]:hover,
+#mixtape-ui .mt-auth .account-menu-item-danger:hover,
+#mixtape-ui .mt-close:hover,
+.mt-dialog button.mt-close:hover {
+  background-color: var(--mint);
+  color: var(--bg);
+}
+#mixtape-ui .mt-station-card:hover {
+  background-color: var(--mint);
+  color: var(--bg);
+}
+#mixtape-ui .mt-station-card:hover :is(small, span, svg) {
+  color: var(--bg);
+  background: transparent;
+}
+#mixtape-ui .mt-search-results a:hover,
+#mixtape-ui .mt-search-results a:hover :is(strong, small, span) {
+  color: var(--bg);
+}
+#mixtape-ui .mt-search-trigger:hover,
+#mixtape-ui .mt-search-trigger:hover :is(span, svg) {
+  background-color: var(--mint);
+  color: var(--bg);
+}
+#mixtape-ui .mt-actions :is(a, button):hover,
+#mixtape-ui .cassette-controls button:not(:disabled):hover,
+#mixtape-ui .mt-profile > button:hover,
+#mixtape-ui .mt-auth > .btn-led:hover {
+  background: var(--mint);
+  color: var(--bg);
+}
+#mixtape-ui .mt-primary:not(:disabled):hover,
+#mixtape-ui .mt-empty button:not(:disabled):hover,
+#mixtape-ui .modal-actions button:last-child:not(:disabled):hover,
+#mixtape-ui .editor-ai-row button:not(.editor-ai-regenerate):not(:disabled):hover {
+  background: #74ffce;
+  color: var(--bg);
+}
+#mixtape-ui :is(.mt-primary, .mt-empty button, .modal-actions button:last-child, .editor-ai-row button:not(.editor-ai-regenerate))::selection {
+  background: var(--bg);
+  color: var(--mint);
+}
+#mixtape-ui .mt-brand:hover {
+  background: transparent;
+  color: var(--text);
+}
+#mixtape-ui .mt-playlist-card:hover {
+  background-color: #20213a;
+  color: white;
+}
+#mixtape-ui .mt-create-card:hover {
+  background: var(--panel);
+  color: var(--mint);
+}
+#mixtape-ui .mt-song-tile:hover,
+#mixtape-ui.mt-discovery .mt-song-tile:hover {
+  color: white;
+}
+#mixtape-ui .mt-featured-track:hover {
+  background: #2c3546;
+  color: white;
+}
+#mixtape-ui .mt-home-nav .mt-home-create:hover {
+  background: #303b50;
+  color: white;
+}
+#mixtape-ui .mt-playback-fallback a:hover {
+  background: var(--panel-2);
+  color: var(--mint);
+}
+#mixtape-ui .streaming-app-links a:hover {
+  background: #ffffff2b;
+  color: white;
+}
+#mixtape-ui .mt-track-current :is(button, a):hover {
+  background-color: transparent;
+  color: inherit;
+}
+#mixtape-ui .mt-create-bar :is(button, a):hover {
+  background: #ffffff40;
+  color: #0a0a0a;
+}
+#mixtape-ui .mt-lens-option:hover {
+  background-color: #1c1c1c;
+  color: #ffffff;
+}
+#mixtape-ui .editor-ai-row button.editor-ai-regenerate:not(:disabled):hover {
+  background: rgba(0, 245, 160, 0.14);
+  color: var(--mint);
+}
+#mixtape-ui .mt-finder-tabs button:hover {
+  background-color: rgba(0, 245, 160, 0.14);
+  color: #ffffff;
+  border-color: var(--mint);
+}
+#mixtape-ui .mt-finder-tabs button.mt-tab-active:hover {
+  background-color: rgba(0, 245, 160, 0.18);
+  color: var(--mint);
 }
