@@ -4,29 +4,21 @@ export const chainId = Number(process.env.NEXT_PUBLIC_CHAIN_ID ?? 8453);
 export const chain = chainId === 84532 ? baseSepolia : base;
 export const isBaseSepolia = chainId === 84532;
 
-export function getAlchemyApiKey(): string {
-  const publicKey = (process.env.NEXT_PUBLIC_ALCHEMY_API_KEY || "").trim();
-  if (publicKey) return publicKey;
-  return (process.env.ALCHEMY_API_KEY || "").trim();
-}
-
-export function getAlchemyWalletTransportConfig(
-  apiKey: string = getAlchemyApiKey()
-): { apiKey: string } {
-  const trimmed = apiKey.trim();
-  if (!trimmed) {
-    throw new Error(
-      "Alchemy API key is not configured (set NEXT_PUBLIC_ALCHEMY_API_KEY)."
-    );
-  }
-  return { apiKey: trimmed };
-}
+export const ALCHEMY_WALLET_PROXY_PATH = "/app/api/alchemy/wallet";
+export const ALCHEMY_RPC_PROXY_PATH = "/app/api/alchemy/rpc";
 
 export function getAlchemyRpcUrl(): string {
-  if (process.env.ALCHEMY_RPC_URL) return process.env.ALCHEMY_RPC_URL;
-  const network = isBaseSepolia ? "base-sepolia" : "base-mainnet";
-  const key = getAlchemyApiKey() || "PLACEHOLDER_VALUE_NOT_SET";
-  return `https://${network}.g.alchemy.com/v2/${key}`;
+  if (typeof window !== "undefined") {
+    return ALCHEMY_RPC_PROXY_PATH;
+  }
+  const explicitRpc = (process.env.ALCHEMY_RPC_URL || "").trim();
+  if (explicitRpc) return explicitRpc;
+  const apiKey = (process.env.ALCHEMY_API_KEY || "").trim();
+  if (apiKey) {
+    const network = isBaseSepolia ? "base-sepolia" : "base-mainnet";
+    return `https://${network}.g.alchemy.com/v2/${apiKey}`;
+  }
+  return chain.rpcUrls.default.http[0];
 }
 
 export const alchemyPolicyId = process.env.NEXT_PUBLIC_ALCHEMY_POLICY_ID;

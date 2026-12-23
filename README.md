@@ -81,9 +81,9 @@ The hosted app uses Alchemy Account Kit for wallet connection, then SIWE against
 
 | Variable | Purpose |
 |----------|---------|
-| `NEXT_PUBLIC_ALCHEMY_API_KEY` | Account Kit client |
+| `ALCHEMY_API_KEY` | Server-only Alchemy key (proxied via `/app/api/alchemy/wallet` and `/app/api/alchemy/rpc`) |
 | `NEXT_PUBLIC_CHAIN_ID` | `8453` (Base) or `84532` (Base Sepolia) |
-| `ALCHEMY_RPC_URL` | Server-side smart-account signature verification |
+| `ALCHEMY_RPC_URL` | Optional server-side Base RPC URL override (falls back to `ALCHEMY_API_KEY` or public Base RPC) |
 | `SIWE_DOMAIN` | **Required in production** — canonical host for SIWE (must match browser host) |
 | `NEXT_PUBLIC_SIWE_DOMAIN` | Client SIWE domain when it differs from `window.location.host` |
 | `NEXT_PUBLIC_APP_URL` | Used for SIWE when its host matches the signed message (alternative to `SIWE_DOMAIN`) |

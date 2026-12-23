@@ -121,7 +121,8 @@ export function SignInButton({
   const { mutate: resolveSmartWallet, isPending } = useMutation({
     mutationFn: async () => {
       if (!signerWallet) return null;
-      return resolveSmartAccountAddress(signerWallet);
+      const accessToken = await getAccessToken().catch(() => null);
+      return resolveSmartAccountAddress(signerWallet, { accessToken });
     },
     onSuccess: (address) => {
       setSmartAccountAddress(address);

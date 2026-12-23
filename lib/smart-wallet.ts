@@ -3,11 +3,25 @@
 import { createSmartWalletClient, alchemyWalletTransport } from "@alchemy/wallet-apis";
 import { toViemAccount, type ConnectedWallet } from "@privy-io/react-auth";
 import type { LocalAccount } from "viem/accounts";
-import { alchemyPolicyId, chain, getAlchemyWalletTransportConfig } from "./chain";
+import { ALCHEMY_WALLET_PROXY_PATH, alchemyPolicyId, chain } from "./chain";
 
-export async function createAlchemySmartWalletClient(signerWallet: ConnectedWallet) {
+export type SmartWalletAuthOptions = {
+  accessToken?: string | null;
+};
+
+export async function createAlchemySmartWalletClient(
+  signerWallet: ConnectedWallet,
+  options?: SmartWalletAuthOptions
+) {
   const account = await toViemAccount({ wallet: signerWallet });
-  const transport = alchemyWalletTransport(getAlchemyWalletTransportConfig());
+  const accessToken = options?.accessToken?.trim() || "";
+  const transport = alchemyWalletTransport({
+    url: ALCHEMY_WALLET_PROXY_PATH,
+    fetchOptions: {
+      credentials: "same-origin",
+      ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {})
+    }
+  });
   return createSmartWalletClient({
     signer: account as unknown as LocalAccount,
     transport,
@@ -17,9 +31,10 @@ export async function createAlchemySmartWalletClient(signerWallet: ConnectedWall
 }
 
 export async function resolveSmartAccountAddress(
-  signerWallet: ConnectedWallet
+  signerWallet: ConnectedWallet,
+  options?: SmartWalletAuthOptions
 ): Promise<string | null> {
-  const client = await createAlchemySmartWalletClient(signerWallet);
+  const client = await createAlchemySmartWalletClient(signerWallet, options);
   const accountList = await client.requestAccount({
     creationHint: { accountType: "sma-b" }
   });
@@ -34,9 +49,10 @@ export type CallRequest = {
 
 export async function sendSmartWalletCalls(
   signerWallet: ConnectedWallet,
-  calls: CallRequest[]
+  calls: CallRequest[],
+  options?: SmartWalletAuthOptions
 ): Promise<{ id: string }> {
-  const client = await createAlchemySmartWalletClient(signerWallet);
+  const client = await createAlchemySmartWalletClient(signerWallet, options);
   const account = await client.requestAccount({
     creationHint: { accountType: "sma-b" }
   });

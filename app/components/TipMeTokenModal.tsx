@@ -37,7 +37,7 @@ export function TipMeTokenModal({
   meTokenAddress,
   curatorLabel
 }: TipMeTokenModalProps) {
-  const { authenticated, login } = usePrivy();
+  const { authenticated, login, getAccessToken } = usePrivy();
   const { wallets } = useWallets();
   const [amountUsd, setAmountUsd] = useState("5");
   const [step, setStep] = useState<Step>("idle");
@@ -97,13 +97,14 @@ export function TipMeTokenModal({
     void (async () => {
       try {
         const { resolveSmartAccountAddress } = await import("../../lib/smart-wallet");
-        const address = await resolveSmartAccountAddress(signerWallet);
+        const accessToken = await getAccessToken().catch(() => null);
+        const address = await resolveSmartAccountAddress(signerWallet, { accessToken });
         setBuyerAddress(address);
       } catch {
         setBuyerAddress(signerWallet.address);
       }
     })();
-  }, [open, signerWallet]);
+  }, [open, signerWallet, getAccessToken]);
 
   const handleBuy = async () => {
     if (!authenticated) {
@@ -180,7 +181,8 @@ export function TipMeTokenModal({
           functionName: "balanceOf",
           args: [recipient]
         });
-        await sendSmartWalletCalls(signerWallet, [approveRouter, swapCall]);
+        const accessToken = await getAccessToken().catch(() => null);
+        await sendSmartWalletCalls(signerWallet, [approveRouter, swapCall], { accessToken });
         const after = await publicClient.readContract({
           address: hubAsset,
           abi: ERC20_ABI,
@@ -208,7 +210,8 @@ export function TipMeTokenModal({
         recipient
       });
 
-      const result = await sendSmartWalletCalls(signerWallet, [approveDiamond, mintCall]);
+      const accessToken = await getAccessToken().catch(() => null);
+      const result = await sendSmartWalletCalls(signerWallet, [approveDiamond, mintCall], { accessToken });
       setTxId(result.id);
       setStep("done");
       setStatus("Tip complete — meTokens minted to your wallet.");
