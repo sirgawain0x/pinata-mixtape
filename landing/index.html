@@ -3,8 +3,54 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mixtape — Share what moves you</title>
+  <title>Creative Mixtape — Share what moves you</title>
   <meta name="description" content="Mixtape is the home for music curators. Build a feeling, name the moment, and share your favorite songs.">
+  <link rel="canonical" href="https://mixtape.creativeplatform.xyz/">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0a0a0a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Mixtape">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Creative Mixtape">
+  <meta property="og:url" content="https://mixtape.creativeplatform.xyz/">
+  <meta property="og:title" content="Creative Mixtape — Share what moves you">
+  <meta property="og:description" content="Mixtape is the home for music curators. Build a feeling, name the moment, and share your favorite songs.">
+  <meta property="og:image" content="https://mixtape.creativeplatform.xyz/og-image.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Creative Mixtape — Music curation and mixtape app">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Creative Mixtape — Share what moves you">
+  <meta name="twitter:description" content="Mixtape is the home for music curators. Build a feeling, name the moment, and share your favorite songs.">
+  <meta name="twitter:image" content="https://mixtape.creativeplatform.xyz/og-image.jpg">
+  <meta name="twitter:image:alt" content="Creative Mixtape — Music curation and mixtape app">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Organization",
+          "name": "Creative Platform",
+          "url": "https://creativeplatform.xyz/",
+          "logo": "https://mixtape.creativeplatform.xyz/og-image.jpg"
+        },
+        {
+          "@type": "WebApplication",
+          "name": "Creative Mixtape",
+          "url": "https://mixtape.creativeplatform.xyz/",
+          "applicationCategory": "MusicApplication",
+          "operatingSystem": "Web",
+          "description": "Mixtape is the home for music curators. Build a feeling, name the moment, and share your favorite songs.",
+          "image": "https://mixtape.creativeplatform.xyz/og-image.jpg"
+        }
+      ]
+    }
+  </script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@0.468.0"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -666,6 +712,13 @@
         });
       });
     });
+  </script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
+      });
+    }
   </script>
 </body>
 </html>

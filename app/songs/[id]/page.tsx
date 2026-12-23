@@ -8,7 +8,7 @@ import SongPlayerShell from "../../components/SongPlayerShell";
 import { getCurrentCreator } from "../../../lib/auth";
 import { canViewMix } from "../../../lib/mixtape-access";
 import { buildCrateUrl, findTrackIndexInMix } from "../../../lib/mixtape-nav";
-import { appAbsoluteUrl } from "../../../lib/seo";
+import { appAbsoluteUrl, defaultOgImageUrl, serializeJsonLd } from "../../../lib/seo";
 import { ensureCreativeTvPlaybackForSong, getMix, getSong } from "../../../lib/mixtapes";
 
 export const dynamic = "force-dynamic";
@@ -20,13 +20,35 @@ type PageProps = {
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { id } = await params;
-  const song = await getSong(Number(id));
+  const songId = Number(id);
+  if (!Number.isInteger(songId) || songId <= 0) {
+    return { title: "Song not found" };
+  }
+  const song = await getSong(songId);
   if (!song) return { title: "Song not found" };
+  const title = `${song.title} · ${song.artist} · Creative Mixtape`;
+  const description = `Listen to ${song.title} by ${song.artist} on the mixtape turntable.`;
+  const url = appAbsoluteUrl(`songs/${songId}`);
+  const ogImage = defaultOgImageUrl();
   return {
-    title: `${song.title} · ${song.artist} · Creative Mixtape`,
-    description: `Listen to ${song.title} by ${song.artist} on the mixtape turntable.`,
+    title,
+    description,
     alternates: {
-      canonical: appAbsoluteUrl(`songs/${id}`)
+      canonical: url
+    },
+    openGraph: {
+      type: "music.song",
+      siteName: "Creative Mixtape",
+      url,
+      title,
+      description,
+      images: [{ url: ogImage, width: 1200, height: 630, alt: `${song.title} by ${song.artist}` }]
+    },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: [ogImage]
     }
   };
 }
@@ -46,9 +68,16 @@ export default async function SongPage({ params, searchParams }: PageProps) {
   const trackParam = query.track != null ? Number(query.track) : null;
 
   const headerStore = await headers();
-  const host = headerStore.get("x-forwarded-host") ?? headerStore.get("host") ?? "";
-  const proto = headerStore.get("x-forwarded-proto") ?? "https";
-  const embedOrigin = host ? `${proto}://${host}` : "";
+  const host = (headerStore.get("x-forwarded-host") ?? headerStore.get("host"))?.split(",")[0]?.trim();
+  const rawProto = headerStore.get("x-forwarded-proto");
+  const proto =
+    rawProto
+      ?.split(",")[0]
+      ?.trim()
+      .toLowerCase()
+      .replace(/\/$/, "") ||
+    (process.env.NODE_ENV === "production" ? "https" : "http");
+  const embedOrigin = host && (proto === "http" || proto === "https") ? `${proto}://${host}` : "";
 
   const [creator, mixes] = await Promise.all([
     getCurrentCreator(),
@@ -66,8 +95,20 @@ export default async function SongPage({ params, searchParams }: PageProps) {
   } : undefined;
   const releaseDetails = [song.albumTitle, song.releaseDate || song.releaseYear, song.duration].filter(Boolean).join(" · ");
 
+  const songJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "MusicRecording",
+    name: song.title,
+    byArtist: { "@type": "MusicGroup", name: song.artist },
+    url: appAbsoluteUrl(`songs/${id}`)
+  };
+
   return (
     <MixtapePageFrame>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(songJsonLd) }}
+      />
       <div className="mt-section-heading">
         <Link href={backMix ? buildCrateUrl({ mixId: backMix.id, trackIndex: backMix.trackIndex }) : "/"}>
           {backMix ? `← Back to ${backMix.title}` : "← Browse Mixtape"}

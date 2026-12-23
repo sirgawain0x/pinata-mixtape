@@ -1,0 +1,22 @@
+# Creative Mixtape
+
+> A music curation, mixtape builder, and radio station web application from Creative Platform.
+
+Creative Mixtape lets curators, DJs, and independent artists capture music taste, assemble reusable song libraries, build timestamped track timelines, and share public mixtapes and broadcast-style radio stations.
+
+## Key Public URLs
+
+- [Home / Landing Page](https://mixtape.creativeplatform.xyz/): Overview of Creative Mixtape and how curation works.
+- [Mixtape App](https://mixtape.creativeplatform.xyz/app): Interactive mixtape explorer, cassette/vinyl player, and crate browser.
+- [Public Mixtapes](https://mixtape.creativeplatform.xyz/app/m/): Shareable playlist pages (`/app/m/<slug>`).
+- [Public Stations](https://mixtape.creativeplatform.xyz/app/s/): Broadcast-style radio stations (`/app/s/<handle>`).
+- [Song Pages](https://mixtape.creativeplatform.xyz/app/songs/): Individual track pages with turntable playback (`/app/songs/<id>`).
+- [XML Sitemap](https://mixtape.creativeplatform.xyz/sitemap.xml): Public index of landing page, app, mixtapes, and stations.
+
+## Creative Platform Ecosystem
+
+- [Creative Platform](https://creativeplatform.xyz/): Main site, documentation, and creator guides.
+- [Creative TV](https://tv.creativeplatform.xyz/): Decentralized video hosting, livestreaming, and programmable IP.
+- [Creative Finance](https://finance.creativeplatform.xyz/): Non-custodial creator treasury, USDC splits, and reporting on Base.
+- [Creative Pixels](https://create.creativeplatform.xyz/): Browser-based local-first multi-track video editor.
+- [Dear Creative](https://news.creativeplatform.xyz/): Platform news and editorial updates.

@@ -206,6 +206,51 @@ const nextConfig = {
         source: "/sitemap.xml",
         destination: rootSeoRewrite("/sitemap.xml"),
         basePath: false
+      },
+      {
+        source: "/favicon.ico",
+        destination: rootSeoRewrite("/favicon.ico"),
+        basePath: false
+      },
+      {
+        source: "/favicon-16x16.png",
+        destination: rootSeoRewrite("/favicon-16x16.png"),
+        basePath: false
+      },
+      {
+        source: "/favicon-32x32.png",
+        destination: rootSeoRewrite("/favicon-32x32.png"),
+        basePath: false
+      },
+      {
+        source: "/apple-touch-icon.png",
+        destination: rootSeoRewrite("/apple-touch-icon.png"),
+        basePath: false
+      },
+      {
+        source: "/og-image.jpg",
+        destination: rootSeoRewrite("/og-image.jpg"),
+        basePath: false
+      },
+      {
+        source: "/manifest.webmanifest",
+        destination: rootSeoRewrite("/manifest.webmanifest"),
+        basePath: false
+      },
+      {
+        source: "/sw.js",
+        destination: rootSeoRewrite("/sw.js"),
+        basePath: false
+      },
+      {
+        source: "/llms.txt",
+        destination: rootSeoRewrite("/llms.txt"),
+        basePath: false
+      },
+      {
+        source: "/icons/:path*",
+        destination: rootSeoRewrite("/icons/:path*"),
+        basePath: false
       }
     ];
   },
@@ -223,6 +268,20 @@ const nextConfig = {
     const embedFrameAncestors =
       "frame-ancestors 'self' https://tv.creativeplatform.xyz https://*.creativeplatform.xyz http://localhost:3000 http://localhost:3001";
     return [
+      {
+        source: "/sw.js",
+        headers: [
+          { key: "Service-Worker-Allowed", value: "/" },
+          { key: "Cache-Control", value: "no-cache, no-store, must-revalidate" },
+          { key: "Content-Type", value: "application/javascript; charset=utf-8" }
+        ]
+      },
+      {
+        source: "/manifest.webmanifest",
+        headers: [
+          { key: "Content-Type", value: "application/manifest+json; charset=utf-8" }
+        ]
+      },
       {
         // Embeddable player/playlist/station routes for Creative TV (e.g. /chones)
         source: "/(embed|m|s)/:path*",
