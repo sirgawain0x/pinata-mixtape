@@ -182,12 +182,13 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
           }}
         />
         {directVideoId ? (
-          <button type="button" onClick={useDirectUrl}>
+          <button type="button" className="mt-yt-search-submit" onClick={useDirectUrl}>
             Use URL
           </button>
         ) : (
           <button
             type="button"
+            className="mt-yt-search-submit"
             disabled={busy || query.trim().length < 2}
             onClick={() => void runSearch(query)}
           >
@@ -202,7 +203,7 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
         </p>
       ) : null}
       {results.length > 0 ? (
-        <ul className="mb-results mt-yt-results">
+        <ul className="mt-yt-results">
           {results.map((item) => (
             <li key={item.videoId} className="mt-yt-result-row">
               {item.thumbnailUrl ? (
@@ -225,6 +226,7 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
               <span className="mt-yt-actions">
                 <button
                   type="button"
+                  className="mt-yt-add-button"
                   onClick={() => {
                     onAdd(item);
                   }}
