@@ -6,6 +6,9 @@ import type { MixInput, TrackInput } from "./mixtapes";
 const DEFAULT_HERMES_SWARM_URL = "https://hermes-swarm-3ortoh2aiq-ue.a.run.app";
 
 export const HERMES_MIXTAPE_PROFILE = "mixtape-agent";
+export const HERMES_CHAT_TIMEOUT_MS = 20_000;
+export const YOUTUBE_RESOLVE_TIMEOUT_MS = 7_000;
+export const MUSICBRAINZ_ENRICH_TIMEOUT_MS = 3_000;
 
 export type HermesChatMessage = {
   role: "system" | "user" | "assistant";
@@ -41,12 +44,17 @@ export function isHermesMixtapeConfigured(): boolean {
 
 export async function callHermesMixtapeChat(
   messages: HermesChatMessage[],
-  options?: { signal?: AbortSignal; user?: string },
+  options?: { signal?: AbortSignal; user?: string; timeoutMs?: number },
 ): Promise<{ content: string; model: string }> {
   const apiKey = process.env.HERMES_API_KEY?.trim();
   if (!apiKey) {
     throw new Error("HERMES_API_KEY is not configured.");
   }
+
+  const timeoutSignal = AbortSignal.timeout(options?.timeoutMs ?? HERMES_CHAT_TIMEOUT_MS);
+  const requestSignal = options?.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
 
   const endpoint = getHermesMixtapeEndpoint();
   const response = await fetch(endpoint, {
@@ -61,7 +69,7 @@ export async function callHermesMixtapeChat(
       stream: false,
       ...(options?.user ? { user: options.user } : {}),
     }),
-    signal: options?.signal,
+    signal: requestSignal,
   });
 
   const text = await response.text();
@@ -123,6 +131,16 @@ function slugId(title: string, artist: string): string {
   return `q:${clean || "track"}`;
 }
 
+function withOptionalTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  return new Promise<T | undefined>((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), timeoutMs);
+    promise
+      .then((value) => resolve(value))
+      .catch(() => resolve(undefined))
+      .finally(() => clearTimeout(timer));
+  });
+}
+
 async function resolveSongQueriesYouTubeFirst(
   rawQueries: unknown[],
   signal?: AbortSignal,
@@ -139,8 +157,10 @@ async function resolveSongQueriesYouTubeFirst(
     import("./song-playback"),
   ]);
 
-  const deadline = AbortSignal.timeout(7_000);
-  const lookupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const ytDeadline = AbortSignal.timeout(YOUTUBE_RESOLVE_TIMEOUT_MS);
+  const ytSignal = signal ? AbortSignal.any([signal, ytDeadline]) : ytDeadline;
+  const mbDeadline = AbortSignal.timeout(MUSICBRAINZ_ENRICH_TIMEOUT_MS);
+  const mbSignal = signal ? AbortSignal.any([signal, mbDeadline]) : mbDeadline;
 
   const normalizedQueries = rawQueries
     .slice(0, 6)
@@ -154,7 +174,7 @@ async function resolveSongQueriesYouTubeFirst(
 
   const resolved = await Promise.all(
     normalizedQueries.map(async ({ title, artist }): Promise<TrackInput | null> => {
-      if (lookupSignal.aborted) {
+      if (ytSignal.aborted) {
         const searchUrl = buildYoutubeSearchUrl(title, artist);
         const embed = inferAssistantTrackEmbed(searchUrl, "");
         return {
@@ -169,13 +189,16 @@ async function resolveSongQueriesYouTubeFirst(
       }
 
       const [ytResult, mbResult] = await Promise.all([
-        findYoutubeVideoForRecording({ title, artist }, lookupSignal).catch(() => ({
+        findYoutubeVideoForRecording({ title, artist }, ytSignal).catch(() => ({
           kind: "search_fallback" as const,
           searchUrl: buildYoutubeSearchUrl(title, artist),
         })),
-        searchMusicBrainzRecordings({ title, artist, limit: 1 })
-          .then((res) => res.recordings[0] as MusicBrainzRecording | undefined)
-          .catch(() => undefined),
+        withOptionalTimeout(
+          searchMusicBrainzRecordings({ title, artist, limit: 1, signal: mbSignal }).then(
+            (res) => res.recordings[0] as MusicBrainzRecording | undefined
+          ),
+          MUSICBRAINZ_ENRICH_TIMEOUT_MS,
+        ),
       ]);
 
       const youtubeWatchUrl = ytResult.kind === "video" ? ytResult.watchUrl : "";

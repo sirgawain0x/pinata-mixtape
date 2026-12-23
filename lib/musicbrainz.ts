@@ -6,6 +6,7 @@ type MusicBrainzRecordingSearchOptions = {
   artist?: string;
   query?: string;
   limit?: number;
+  signal?: AbortSignal;
 };
 
 export type MusicBrainzRecording = {
@@ -129,19 +130,24 @@ export async function searchMusicBrainzRecordings(
   const query = buildQuery(options);
   const limit = Math.min(Math.max(options.limit ?? 5, 1), 10);
 
+  options.signal?.throwIfAborted();
   await respectRateLimit();
+  options.signal?.throwIfAborted();
 
   const url = new URL(MUSICBRAINZ_BASE);
   url.searchParams.set("query", query);
   url.searchParams.set("fmt", "json");
   url.searchParams.set("limit", String(limit));
 
+  const timeout = AbortSignal.timeout(3_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
   const response = await fetch(url, {
     headers: {
       "User-Agent": USER_AGENT,
       Accept: "application/json"
     },
-    signal: AbortSignal.timeout(12_000),
+    signal,
     cache: "no-store"
   });
 

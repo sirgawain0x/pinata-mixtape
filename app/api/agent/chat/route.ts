@@ -1,16 +1,27 @@
 import { cookies } from "next/headers";
-import { isAiGatewayConfigured } from "../../../../lib/ai-gateway";
+import { isAiGatewayConfigured, isDirectAiGatewayConfigured } from "../../../../lib/ai-gateway";
 import { getCurrentCreator } from "../../../../lib/auth";
 import { isHermesMixtapeConfigured, runHermesMixtapeChat } from "../../../../lib/hermes-mixtape";
 import { listMixes, listSongs, seedMixes } from "../../../../lib/mixtapes";
-import { createPlaylistDraft, playlistConversationSchema } from "../../../../lib/playlist-agent";
+import {
+  AI_GATEWAY_TIMEOUT_MS,
+  createPlaylistDraft,
+  playlistConversationSchema,
+} from "../../../../lib/playlist-agent";
 import { clientLimiterKey, rateLimitHit } from "../../../../lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
+const AGENT_OVERALL_DEADLINE_MS = 50_000;
 const GUEST_COOKIE = "mixtape_guest_id";
 const GUEST_TTL_SECONDS = 60 * 60 * 24 * 30;
+
+function isTimeoutError(error: unknown): boolean {
+  const name = (error as Error | undefined)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
 
 async function resolveAgentIdentity(creator: { id: number; walletAddress: string } | null) {
   if (creator) {
@@ -96,37 +107,71 @@ export async function POST(request: Request) {
     );
   }
 
+  const overallSignal = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
+  ]);
+
   try {
     if (isHermesMixtapeConfigured()) {
-      const result = await runHermesMixtapeChat(
-        parsed.data.messages,
-        {
-          mixes: matchedMixes.map((mix) => ({
-            id: mix.id,
-            slug: mix.slug,
-            title: mix.title,
-            genre: mix.genre,
-            tracks: mix.tracks.map((t) => ({ title: t.title, artist: t.artist })),
-          })),
-          songs: matchedSongs.map((s) => ({
-            id: s.id,
-            title: s.title,
-            artist: s.artist,
-            youtubeUrl: s.youtubeUrl,
-          })),
-        },
-        { signal: request.signal, user: identity.user, previousDraft }
-      );
-      return appendGuestCookie(
-        Response.json({
-          ...result,
-          matchedMixes: compactMixes,
-          agent: "mixtape-agent",
-        })
-      );
+      try {
+        const result = await runHermesMixtapeChat(
+          parsed.data.messages,
+          {
+            mixes: matchedMixes.map((mix) => ({
+              id: mix.id,
+              slug: mix.slug,
+              title: mix.title,
+              genre: mix.genre,
+              tracks: mix.tracks.map((t) => ({ title: t.title, artist: t.artist })),
+            })),
+            songs: matchedSongs.map((s) => ({
+              id: s.id,
+              title: s.title,
+              artist: s.artist,
+              youtubeUrl: s.youtubeUrl,
+            })),
+          },
+          { signal: overallSignal, user: identity.user, previousDraft }
+        );
+        return appendGuestCookie(
+          Response.json({
+            ...result,
+            matchedMixes: compactMixes,
+            agent: "mixtape-agent",
+          })
+        );
+      } catch (hermesError) {
+        if (overallSignal.aborted || !isDirectAiGatewayConfigured()) {
+          throw hermesError;
+        }
+        console.warn("[mixtape-agent] falling back to AI Gateway", {
+          reason: isTimeoutError(hermesError) ? "timeout" : "upstream_error",
+        });
+        const fallback = await createPlaylistDraft(
+          parsed.data.messages,
+          overallSignal,
+          previousDraft,
+          { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+        );
+        return appendGuestCookie(
+          Response.json({
+            reply: fallback.reply,
+            draft: fallback.draft,
+            tracks: fallback.draft?.tracks ?? [],
+            matchedMixes: compactMixes,
+            agent: "ai-gateway-fallback",
+          })
+        );
+      }
     }
 
-    const fallback = await createPlaylistDraft(parsed.data.messages, request.signal, previousDraft);
+    const fallback = await createPlaylistDraft(
+      parsed.data.messages,
+      overallSignal,
+      previousDraft,
+      { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+    );
     return appendGuestCookie(
       Response.json({
         reply: fallback.reply,
@@ -136,15 +181,18 @@ export async function POST(request: Request) {
         agent: "ai-gateway",
       })
     );
-  } catch {
+  } catch (error) {
+    const timedOut = isTimeoutError(error) || overallSignal.aborted;
     return appendGuestCookie(
       Response.json(
         {
-          error: "Mixtape Agent could not finish this request. Please try again.",
+          error: timedOut
+            ? "Mixtape Agent timed out. Please try a shorter request or search YouTube directly."
+            : "Mixtape Agent could not finish this request. Please try again.",
           matchedMixes: compactMixes,
           tracks: matchedSongs,
         },
-        { status: 502 }
+        { status: timedOut ? 504 : 502 }
       )
     );
   }

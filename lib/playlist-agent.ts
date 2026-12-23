@@ -34,10 +34,15 @@ const responseSchema = z.object({
     .nullable(),
 });
 
+export const AI_GATEWAY_TIMEOUT_MS = 15_000;
+const YOUTUBE_LINK_BUDGET_MS = 7_000;
+const MUSICBRAINZ_TOOL_TIMEOUT_MS = 3_000;
+
 export async function createPlaylistDraft(
   messages: z.infer<typeof playlistConversationSchema>["messages"],
   signal?: AbortSignal,
-  previousDraft: MixInput | null = null
+  previousDraft: MixInput | null = null,
+  options?: { timeoutMs?: number }
 ) {
   const recordings = new Map<string, MusicBrainzRecording>();
   let lookupCount = 0;
@@ -68,7 +73,10 @@ Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
         execute: async ({ title, artist }) => {
           if (lookupCount++ >= 6) return { recordings: [], note: "Lookup limit reached. Finish the current draft." };
           try {
-            const result = await searchMusicBrainzRecordings({ title, artist, limit: 3 });
+            const mbSignal = signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(MUSICBRAINZ_TOOL_TIMEOUT_MS)])
+              : AbortSignal.timeout(MUSICBRAINZ_TOOL_TIMEOUT_MS);
+            const result = await searchMusicBrainzRecordings({ title, artist, limit: 3, signal: mbSignal });
             result.recordings.forEach((recording) => recordings.set(recording.id, recording));
             return result;
           } catch { return { recordings: [], note: "MusicBrainz is unavailable. Ask the user to add or verify this song in the editor." }; }
@@ -76,7 +84,11 @@ Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
       })
     }
   });
-  const result = await agent.generate({ messages, abortSignal: signal, timeout: 75_000 });
+  const result = await agent.generate({
+    messages,
+    abortSignal: signal,
+    timeout: options?.timeoutMs ?? AI_GATEWAY_TIMEOUT_MS,
+  });
   const { reply, playlist } = result.output;
   if (!playlist) return { reply, draft: null };
   const details = parsePlaylistDetails(playlist);
@@ -89,7 +101,7 @@ Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
       musicbrainzId: recording.id, musicbrainzUrl: recording.url,
       listenUrl: buildYoutubeSearchUrl(recording.title, recording.artistCredit) }];
   });
-  const linkDeadline = AbortSignal.timeout(5_000);
+  const linkDeadline = AbortSignal.timeout(YOUTUBE_LINK_BUDGET_MS);
   const linkSignal = signal ? AbortSignal.any([signal, linkDeadline]) : linkDeadline;
   const youtubeApiBudget = { remaining: 6 };
   for (const track of tracks) {

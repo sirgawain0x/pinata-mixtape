@@ -1,15 +1,26 @@
 import { cookies } from "next/headers";
-import { isAiGatewayConfigured } from "../../../../lib/ai-gateway";
+import { isAiGatewayConfigured, isDirectAiGatewayConfigured } from "../../../../lib/ai-gateway";
 import { getCurrentCreator } from "../../../../lib/auth";
 import { createHermesPlaylistDraft, isHermesMixtapeConfigured } from "../../../../lib/hermes-mixtape";
-import { createPlaylistDraft, playlistConversationSchema } from "../../../../lib/playlist-agent";
+import {
+  AI_GATEWAY_TIMEOUT_MS,
+  createPlaylistDraft,
+  playlistConversationSchema,
+} from "../../../../lib/playlist-agent";
 import { clientLimiterKey, rateLimitHit } from "../../../../lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
+const AGENT_OVERALL_DEADLINE_MS = 50_000;
 const GUEST_COOKIE = "mixtape_guest_id";
 const GUEST_TTL_SECONDS = 60 * 60 * 24 * 30;
+
+function isTimeoutError(error: unknown): boolean {
+  const name = (error as Error | undefined)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
 
 async function resolveAgentIdentity(creator: { id: number; walletAddress: string } | null) {
   if (creator) {
@@ -58,29 +69,69 @@ export async function POST(request: Request) {
   }
 
   const identity = await resolveAgentIdentity(creator);
-  try {
-    const previousDraft = parsed.data.previousDraft ?? null;
-    const result = isHermesMixtapeConfigured()
-      ? await createHermesPlaylistDraft(parsed.data.messages, request.signal, previousDraft, {
-          user: identity.user,
-        })
-      : await createPlaylistDraft(parsed.data.messages, request.signal, previousDraft);
+  const overallSignal = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
+  ]);
 
-    const response = Response.json({ ...result, agent: isHermesMixtapeConfigured() ? "mixtape-agent" : "ai-gateway" });
+  const appendGuestCookie = (res: Response) => {
     if (identity.newGuestId) {
-      response.headers.append(
+      res.headers.append(
         "Set-Cookie",
         `${GUEST_COOKIE}=${identity.newGuestId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${GUEST_TTL_SECONDS}${
           process.env.NODE_ENV === "production" ? "; Secure" : ""
         }`
       );
     }
-    return response;
-  } catch {
-    // Provider errors can contain request details. Keep them out of the public response.
-    return Response.json(
-      { error: "The assistant could not finish this request. Try again or continue with the form." },
-      { status: 502 }
+    return res;
+  };
+
+  try {
+    const previousDraft = parsed.data.previousDraft ?? null;
+    if (isHermesMixtapeConfigured()) {
+      try {
+        const result = await createHermesPlaylistDraft(
+          parsed.data.messages,
+          overallSignal,
+          previousDraft,
+          { user: identity.user }
+        );
+        return appendGuestCookie(Response.json({ ...result, agent: "mixtape-agent" }));
+      } catch (hermesError) {
+        if (overallSignal.aborted || !isDirectAiGatewayConfigured()) {
+          throw hermesError;
+        }
+        console.warn("[playlist-agent] falling back to AI Gateway", {
+          reason: isTimeoutError(hermesError) ? "timeout" : "upstream_error",
+        });
+        const fallback = await createPlaylistDraft(
+          parsed.data.messages,
+          overallSignal,
+          previousDraft,
+          { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+        );
+        return appendGuestCookie(Response.json({ ...fallback, agent: "ai-gateway-fallback" }));
+      }
+    }
+
+    const result = await createPlaylistDraft(
+      parsed.data.messages,
+      overallSignal,
+      previousDraft,
+      { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+    );
+    return appendGuestCookie(Response.json({ ...result, agent: "ai-gateway" }));
+  } catch (error) {
+    const timedOut = isTimeoutError(error) || overallSignal.aborted;
+    return appendGuestCookie(
+      Response.json(
+        {
+          error: timedOut
+            ? "The assistant timed out. Try again or continue with the form."
+            : "The assistant could not finish this request. Try again or continue with the form.",
+        },
+        { status: timedOut ? 504 : 502 }
+      )
     );
   }
 }

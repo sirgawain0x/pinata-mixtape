@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { isAiGatewayConfigured } from "../lib/ai-gateway";
-import { callHermesMixtapeChat, isHermesMixtapeConfigured } from "../lib/hermes-mixtape";
+import {
+  callHermesMixtapeChat,
+  HERMES_CHAT_TIMEOUT_MS,
+  isHermesMixtapeConfigured,
+  MUSICBRAINZ_ENRICH_TIMEOUT_MS,
+  YOUTUBE_RESOLVE_TIMEOUT_MS,
+} from "../lib/hermes-mixtape";
+import { AI_GATEWAY_TIMEOUT_MS } from "../lib/playlist-agent";
 
 const savedEnv = { ...process.env };
 const savedFetch = globalThis.fetch;
@@ -56,4 +63,35 @@ test("callHermesMixtapeChat hits /p/mixtape-agent/v1/chat/completions with model
   assert.equal(capturedBody.user, "creator:0xabc");
   assert.equal(res.model, "mixtape-agent");
   assert.equal(res.content, "Curated 3 tracks on Base.");
+});
+
+test("agent latency budget constants match production SLA", () => {
+  assert.equal(HERMES_CHAT_TIMEOUT_MS, 20_000);
+  assert.equal(AI_GATEWAY_TIMEOUT_MS, 15_000);
+  assert.equal(YOUTUBE_RESOLVE_TIMEOUT_MS, 7_000);
+  assert.equal(MUSICBRAINZ_ENRICH_TIMEOUT_MS, 3_000);
+});
+
+test("callHermesMixtapeChat aborts stalled requests at timeoutMs", async () => {
+  process.env.HERMES_API_KEY = "hermes-test-key";
+  process.env.HERMES_SWARM_URL = "https://swarm.example.com";
+
+  globalThis.fetch = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      const keepAlive = setTimeout(() => {
+        reject(new Error("timeoutMs did not abort stalled fetch"));
+      }, 500);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(keepAlive);
+        reject(init.signal?.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    })) as unknown as typeof fetch;
+
+  await assert.rejects(
+    () => callHermesMixtapeChat([{ role: "user", content: "Slow query" }], { timeoutMs: 30 }),
+    (err: unknown) => {
+      const name = (err as Error)?.name;
+      return name === "TimeoutError" || name === "AbortError";
+    },
+  );
 });
