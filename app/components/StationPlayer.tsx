@@ -132,9 +132,24 @@ export default function StationPlayer({
       if (videoId && ytPlayerRef.current) {
         ytPlayerRef.current.seekTo?.(0, true);
         ytPlayerRef.current.playVideo?.();
-      } else if (audioRef.current) {
+        return;
+      }
+      const isOnlyIframe =
+        only.kind === "music" &&
+        only.song?.embedSourceKind === "iframe_allowed" &&
+        Boolean(only.song.embedIframeUrl);
+      if (isOnlyIframe) {
+        setPlaybackNonce((n) => n + 1);
+        return;
+      }
+      const onlyAudioUrl = audioPlayableUrl(only);
+      if (onlyAudioUrl && audioRef.current) {
         audioRef.current.currentTime = 0;
         void audioRef.current.play().catch(() => setAutoplayBlocked(true));
+        return;
+      }
+      if (only.kind === "text") {
+        setPlaybackNonce((n) => n + 1);
       }
       return;
     }

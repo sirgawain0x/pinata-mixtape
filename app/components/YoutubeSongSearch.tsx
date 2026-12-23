@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { youtubeEmbedUrl, youtubeVideoId } from "../../lib/youtube";
 
 export type YoutubeSongMatch = {
@@ -30,63 +30,104 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
   const [error, setError] = useState("");
   const [unconfigured, setUnconfigured] = useState(false);
 
+  const debounceTimerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const lastSearchedQueryRef = useRef("");
+
   const directVideoId = youtubeVideoId(query.trim());
 
-  const runSearch = useCallback(async (searchQuery: string, signal?: AbortSignal) => {
-    const trimmed = searchQuery.trim();
-    if (trimmed.length < 2 || youtubeVideoId(trimmed)) {
-      setResults([]);
-      setError("");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    setUnconfigured(false);
-    try {
-      const params = new URLSearchParams({ q: trimmed, limit: "6" });
-      const response = await fetch(`${APP_BASE}/api/youtube/search?${params}`, { signal });
-      const data = (await response.json().catch(() => ({}))) as {
-        results?: YoutubeSongMatch[];
-        configured?: boolean;
-        error?: string;
-      };
-      if (data.configured === false) {
-        setUnconfigured(true);
-        setResults([]);
-        setError(data.error ?? "YouTube search is unavailable right now. Paste a YouTube link directly.");
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(data.error ?? "YouTube search failed.");
-      }
-      setResults(data.results ?? []);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") return;
-      setError((err as Error).message);
-      setResults([]);
-    } finally {
-      if (!signal?.aborted) setBusy(false);
+  const cancelPendingDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
     }
   }, []);
 
+  const runSearch = useCallback(
+    async (searchQuery: string) => {
+      cancelPendingDebounce();
+      abortRef.current?.abort();
+
+      const trimmed = searchQuery.trim();
+      if (trimmed.length < 2 || youtubeVideoId(trimmed)) {
+        lastSearchedQueryRef.current = "";
+        setResults([]);
+        setError("");
+        setBusy(false);
+        return;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      lastSearchedQueryRef.current = trimmed;
+      setBusy(true);
+      setError("");
+      setUnconfigured(false);
+      try {
+        const params = new URLSearchParams({ q: trimmed, limit: "6" });
+        const response = await fetch(`${APP_BASE}/api/youtube/search?${params}`, {
+          signal: controller.signal,
+        });
+        const data = (await response.json().catch(() => ({}))) as {
+          results?: YoutubeSongMatch[];
+          configured?: boolean;
+          error?: string;
+        };
+        if (controller.signal.aborted) return;
+        if (data.configured === false) {
+          setUnconfigured(true);
+          setResults([]);
+          setError(data.error ?? "YouTube search is unavailable right now. Paste a YouTube link directly.");
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(data.error ?? "YouTube search failed.");
+        }
+        setResults(data.results ?? []);
+      } catch (err) {
+        if (controller.signal.aborted || (err as Error).name === "AbortError") return;
+        lastSearchedQueryRef.current = "";
+        setError((err as Error).message);
+        setResults([]);
+      } finally {
+        if (!controller.signal.aborted) setBusy(false);
+      }
+    },
+    [cancelPendingDebounce]
+  );
+
   useEffect(() => {
     const trimmed = query.trim();
+    cancelPendingDebounce();
     if (trimmed.length < 2 || youtubeVideoId(trimmed)) {
+      abortRef.current?.abort();
+      lastSearchedQueryRef.current = "";
       setResults([]);
+      setBusy(false);
       return;
     }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void runSearch(trimmed, controller.signal);
+    if (trimmed === lastSearchedQueryRef.current) return;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void runSearch(trimmed);
     }, 400);
     return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+      cancelPendingDebounce();
     };
-  }, [query, runSearch]);
+  }, [cancelPendingDebounce, query, runSearch]);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingDebounce();
+      abortRef.current?.abort();
+    };
+  }, [cancelPendingDebounce]);
 
   function useDirectUrl() {
     if (!directVideoId) return;
+    cancelPendingDebounce();
+    abortRef.current?.abort();
+    lastSearchedQueryRef.current = "";
     const watchUrl = `https://www.youtube.com/watch?v=${directVideoId}`;
     const match: YoutubeSongMatch = {
       videoId: directVideoId,
