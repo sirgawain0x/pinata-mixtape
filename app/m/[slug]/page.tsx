@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import { getCurrentCreator } from "../../../lib/auth";
 import { canViewMix } from "../../../lib/mixtape-access";
-import { appAbsoluteUrl } from "../../../lib/seo";
+import { appAbsoluteUrl, defaultOgImageUrl, serializeJsonLd } from "../../../lib/seo";
 import MixtapePageFrame from "../../components/MixtapePageFrame";
 import PlaylistDetail from "../../components/PlaylistDetail";
 import { getMixBySlug } from "../../../lib/mixtapes";
@@ -17,11 +17,29 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   if (!mix || !mix.isPublic) {
     return { title: "Mixtape not found" };
   }
+  const title = `${mix.title} · Mixtape`;
+  const description = mix.description || mix.shareNote || `A curated mixtape with ${mix.tracks.length} tracks.`;
+  const url = appAbsoluteUrl(`m/${mix.slug}`);
+  const ogImage = defaultOgImageUrl();
   return {
-    title: `${mix.title} · Mixtape`,
-    description: mix.description || mix.shareNote || `A curated mixtape with ${mix.tracks.length} tracks.`,
+    title,
+    description,
     alternates: {
-      canonical: appAbsoluteUrl(`m/${mix.slug}`)
+      canonical: url
+    },
+    openGraph: {
+      type: "music.playlist",
+      siteName: "Creative Mixtape",
+      url,
+      title,
+      description,
+      images: [{ url: ogImage, width: 1200, height: 630, alt: mix.title }]
+    },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: [ogImage]
     }
   };
 }
@@ -42,8 +60,26 @@ export default async function PublicMixPage({ params }: PageProps) {
     );
   }
 
+  const playlistJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "MusicPlaylist",
+    name: mix.title,
+    description: mix.description || mix.shareNote || `A curated mixtape with ${mix.tracks.length} tracks.`,
+    url: appAbsoluteUrl(`m/${mix.slug}`),
+    numTracks: mix.tracks.length,
+    track: mix.tracks.slice(0, 50).map((track) => ({
+      "@type": "MusicRecording",
+      name: track.title,
+      byArtist: { "@type": "MusicGroup", name: track.artist }
+    }))
+  };
+
   return (
     <MixtapePageFrame>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(playlistJsonLd) }}
+      />
       <PlaylistDetail mix={mix} trackIndex={0} canEdit={false} signedIn={Boolean(creator)} />
     </MixtapePageFrame>
   );

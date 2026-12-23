@@ -37,6 +37,27 @@ export function appAbsoluteUrl(route = ""): string {
   return absoluteUrl(appPath(route));
 }
 
+export const DEFAULT_OG_IMAGE_PATH = "/og-image.jpg";
+
+export function defaultOgImageUrl(): string {
+  return absoluteUrl(DEFAULT_OG_IMAGE_PATH);
+}
+
+export function resolveOgImageUrl(candidate?: string | null): string {
+  const trimmed = candidate?.trim();
+  if (!trimmed) return defaultOgImageUrl();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  // Reject explicit non-http(s) URI schemes (e.g. javascript:, data:)
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return defaultOgImageUrl();
+  const normalized = trimmed.replace(/^\.\/+/, "");
+  return absoluteUrl(normalized);
+}
+
+export function serializeJsonLd(data: unknown): string {
+  return JSON.stringify(data).replace(/</g, "\\u003c");
+}
+
 export function marketingLandingHtml(rawHtml: string): string {
   const canonical = absoluteUrl("/");
   if (rawHtml.includes('rel="canonical"')) {

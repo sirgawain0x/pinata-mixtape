@@ -14,7 +14,7 @@ import { getSong } from "../../../lib/mixtapes";
 import { isLegacyStreamingUrl, trackUsesOnlyLegacyStreamingSources } from "../../../lib/track-playback-policy";
 import { resolvePlaybackSource } from "../../../lib/song-playback";
 import { youtubeVideoId } from "../../../lib/youtube";
-import { appAbsoluteUrl } from "../../../lib/seo";
+import { appAbsoluteUrl, resolveOgImageUrl, serializeJsonLd } from "../../../lib/seo";
 
 export const dynamic = "force-dynamic";
 
@@ -26,11 +26,29 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   if (!station || !station.isPublic) {
     return { title: "Station not found" };
   }
+  const title = `${station.name} · @${station.handle} · Mixtape Radio`;
+  const description = station.tagline || `Listen to ${station.name} on Mixtape Radio.`;
+  const url = appAbsoluteUrl(`s/${station.handle}`);
+  const ogImage = resolveOgImageUrl(station.coverUrl);
   return {
-    title: `${station.name} · @${station.handle} · Mixtape Radio`,
-    description: station.tagline || `Listen to ${station.name} on Mixtape Radio.`,
+    title,
+    description,
     alternates: {
-      canonical: appAbsoluteUrl(`s/${station.handle}`)
+      canonical: url
+    },
+    openGraph: {
+      type: "website",
+      siteName: "Creative Mixtape",
+      url,
+      title,
+      description,
+      images: [{ url: ogImage, alt: station.name }]
+    },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: [ogImage]
     }
   };
 }
@@ -129,8 +147,21 @@ export default async function StationListenPage({ params }: PageProps) {
     })
   )).filter((segment) => segment !== null);
 
+  const stationJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "RadioChannel",
+    name: station.name,
+    description: station.tagline || `Listen to ${station.name} on Mixtape Radio.`,
+    url: appAbsoluteUrl(`s/${station.handle}`),
+    image: resolveOgImageUrl(station.coverUrl)
+  };
+
   return (
     <main className="shell">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(stationJsonLd) }}
+      />
       <section className="hero">
         <div className="hero-copy">
           <p className="hero-mark"><span>Influencer Radio</span></p>
