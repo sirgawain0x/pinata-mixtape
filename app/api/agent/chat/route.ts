@@ -35,6 +35,12 @@ async function resolveAgentIdentity(creator: { id: number; walletAddress: string
 }
 
 export async function POST(request: Request) {
+  const deadlineAt = Date.now() + AGENT_OVERALL_DEADLINE_MS;
+  const overallSignal = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
+  ]);
+
   const creator = await getCurrentCreator();
   const limitKey = creator
     ? `agent-chat:creator:${creator.id}`
@@ -107,10 +113,21 @@ export async function POST(request: Request) {
     );
   }
 
-  const overallSignal = AbortSignal.any([
-    request.signal,
-    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
-  ]);
+  if (overallSignal.aborted) {
+    return appendGuestCookie(
+      Response.json(
+        {
+          error: "Mixtape Agent timed out. Please try a shorter request or search YouTube directly.",
+          matchedMixes: compactMixes,
+          tracks: matchedSongs,
+        },
+        { status: 504 }
+      )
+    );
+  }
+
+  const remainingTimeoutMs = () =>
+    Math.min(AI_GATEWAY_TIMEOUT_MS, Math.max(1_000, deadlineAt - Date.now()));
 
   try {
     if (isHermesMixtapeConfigured()) {
@@ -152,7 +169,7 @@ export async function POST(request: Request) {
           parsed.data.messages,
           overallSignal,
           previousDraft,
-          { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+          { timeoutMs: remainingTimeoutMs() }
         );
         return appendGuestCookie(
           Response.json({
@@ -170,7 +187,7 @@ export async function POST(request: Request) {
       parsed.data.messages,
       overallSignal,
       previousDraft,
-      { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+      { timeoutMs: remainingTimeoutMs() }
     );
     return appendGuestCookie(
       Response.json({

@@ -45,13 +45,14 @@ const USER_AGENT = "PinataMixtape/0.1.0 ( https://github.com/raid-guild )";
 
 export async function findMusicBrainzRecordingLink(id: string, signal?: AbortSignal): Promise<string | undefined> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
-  signal?.throwIfAborted();
-  await respectRateLimit();
-  signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(3_000);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  combinedSignal.throwIfAborted();
+  await respectRateLimit(combinedSignal);
+  combinedSignal.throwIfAborted();
   const response = await fetch(`${MUSICBRAINZ_BASE}/${id}?inc=url-rels&fmt=json`, {
     headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: combinedSignal,
     next: { revalidate: 86_400 }
   });
   if (!response.ok) return;
@@ -67,15 +68,37 @@ export async function findMusicBrainzRecordingLink(id: string, signal?: AbortSig
 
 let lastMusicBrainzRequestAt = 0;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
-async function respectRateLimit(): Promise<void> {
+async function respectRateLimit(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const now = Date.now();
   const scheduledAt = Math.max(now, lastMusicBrainzRequestAt + 1100);
   lastMusicBrainzRequestAt = scheduledAt;
-  if (scheduledAt > now) await sleep(scheduledAt - now);
+  if (scheduledAt > now) {
+    try {
+      await sleepWithSignal(scheduledAt - now, signal);
+    } catch (error) {
+      if (lastMusicBrainzRequestAt === scheduledAt) {
+        lastMusicBrainzRequestAt = Math.max(Date.now(), scheduledAt - 1100);
+      }
+      throw error;
+    }
+  }
 }
 
 function quotedTerm(value: string): string {
@@ -130,17 +153,17 @@ export async function searchMusicBrainzRecordings(
   const query = buildQuery(options);
   const limit = Math.min(Math.max(options.limit ?? 5, 1), 10);
 
-  options.signal?.throwIfAborted();
-  await respectRateLimit();
-  options.signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(3_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+  signal.throwIfAborted();
+  await respectRateLimit(signal);
+  signal.throwIfAborted();
 
   const url = new URL(MUSICBRAINZ_BASE);
   url.searchParams.set("query", query);
   url.searchParams.set("fmt", "json");
   url.searchParams.set("limit", String(limit));
-
-  const timeout = AbortSignal.timeout(3_000);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 
   const response = await fetch(url, {
     headers: {

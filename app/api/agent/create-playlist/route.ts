@@ -38,6 +38,12 @@ async function resolveAgentIdentity(creator: { id: number; walletAddress: string
 }
 
 export async function POST(request: Request) {
+  const deadlineAt = Date.now() + AGENT_OVERALL_DEADLINE_MS;
+  const overallSignal = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
+  ]);
+
   const creator = await getCurrentCreator();
   const limitKey = creator
     ? `playlist-agent:${creator.id}`
@@ -69,10 +75,6 @@ export async function POST(request: Request) {
   }
 
   const identity = await resolveAgentIdentity(creator);
-  const overallSignal = AbortSignal.any([
-    request.signal,
-    AbortSignal.timeout(AGENT_OVERALL_DEADLINE_MS),
-  ]);
 
   const appendGuestCookie = (res: Response) => {
     if (identity.newGuestId) {
@@ -85,6 +87,18 @@ export async function POST(request: Request) {
     }
     return res;
   };
+
+  if (overallSignal.aborted) {
+    return appendGuestCookie(
+      Response.json(
+        { error: "The assistant timed out. Try again or continue with the form." },
+        { status: 504 }
+      )
+    );
+  }
+
+  const remainingTimeoutMs = () =>
+    Math.min(AI_GATEWAY_TIMEOUT_MS, Math.max(1_000, deadlineAt - Date.now()));
 
   try {
     const previousDraft = parsed.data.previousDraft ?? null;
@@ -108,7 +122,7 @@ export async function POST(request: Request) {
           parsed.data.messages,
           overallSignal,
           previousDraft,
-          { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+          { timeoutMs: remainingTimeoutMs() }
         );
         return appendGuestCookie(Response.json({ ...fallback, agent: "ai-gateway-fallback" }));
       }
@@ -118,7 +132,7 @@ export async function POST(request: Request) {
       parsed.data.messages,
       overallSignal,
       previousDraft,
-      { timeoutMs: AI_GATEWAY_TIMEOUT_MS }
+      { timeoutMs: remainingTimeoutMs() }
     );
     return appendGuestCookie(Response.json({ ...result, agent: "ai-gateway" }));
   } catch (error) {

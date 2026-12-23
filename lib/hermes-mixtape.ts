@@ -1,14 +1,18 @@
 import type { z } from "zod";
-import type { MusicBrainzRecording } from "./musicbrainz";
 import type { playlistConversationSchema } from "./playlist-agent";
 import type { MixInput, TrackInput } from "./mixtapes";
+import {
+  MUSICBRAINZ_ENRICH_TIMEOUT_MS,
+  resolveSongQueriesYouTubeFirst,
+  YOUTUBE_RESOLVE_TIMEOUT_MS,
+} from "./track-resolution";
+
+export { MUSICBRAINZ_ENRICH_TIMEOUT_MS, resolveSongQueriesYouTubeFirst, YOUTUBE_RESOLVE_TIMEOUT_MS };
 
 const DEFAULT_HERMES_SWARM_URL = "https://hermes-swarm-3ortoh2aiq-ue.a.run.app";
 
 export const HERMES_MIXTAPE_PROFILE = "mixtape-agent";
 export const HERMES_CHAT_TIMEOUT_MS = 20_000;
-export const YOUTUBE_RESOLVE_TIMEOUT_MS = 7_000;
-export const MUSICBRAINZ_ENRICH_TIMEOUT_MS = 3_000;
 
 export type HermesChatMessage = {
   role: "system" | "user" | "assistant";
@@ -115,128 +119,6 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
     }
   }
   return null;
-}
-
-function formatDurationMs(durationMs?: number | null): string {
-  if (!durationMs || durationMs <= 0) return "";
-  return `${Math.floor(durationMs / 60000)}:${String(Math.floor(durationMs / 1000) % 60).padStart(2, "0")}`;
-}
-
-function slugId(title: string, artist: string): string {
-  const clean = `${artist}-${title}`
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return `q:${clean || "track"}`;
-}
-
-function withOptionalTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
-  return new Promise<T | undefined>((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), timeoutMs);
-    promise
-      .then((value) => resolve(value))
-      .catch(() => resolve(undefined))
-      .finally(() => clearTimeout(timer));
-  });
-}
-
-async function resolveSongQueriesYouTubeFirst(
-  rawQueries: unknown[],
-  signal?: AbortSignal,
-): Promise<{ tracks: TrackInput[]; resolvedIds: string[] }> {
-  const [
-    { searchMusicBrainzRecordings },
-    { findYoutubeVideoForRecording },
-    { buildYoutubeSearchUrl },
-    { inferAssistantTrackEmbed },
-  ] = await Promise.all([
-    import("./musicbrainz"),
-    import("./youtube-data-lookup-core"),
-    import("./recording-links"),
-    import("./song-playback"),
-  ]);
-
-  const ytDeadline = AbortSignal.timeout(YOUTUBE_RESOLVE_TIMEOUT_MS);
-  const ytSignal = signal ? AbortSignal.any([signal, ytDeadline]) : ytDeadline;
-  const mbDeadline = AbortSignal.timeout(MUSICBRAINZ_ENRICH_TIMEOUT_MS);
-  const mbSignal = signal ? AbortSignal.any([signal, mbDeadline]) : mbDeadline;
-
-  const normalizedQueries = rawQueries
-    .slice(0, 6)
-    .flatMap((q) => {
-      if (!q || typeof q !== "object") return [];
-      const rec = q as { title?: unknown; artist?: unknown };
-      const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 160) : "";
-      const artist = typeof rec.artist === "string" ? rec.artist.trim().slice(0, 120) : "";
-      return title ? [{ title, artist }] : [];
-    });
-
-  const resolved = await Promise.all(
-    normalizedQueries.map(async ({ title, artist }): Promise<TrackInput | null> => {
-      if (ytSignal.aborted) {
-        const searchUrl = buildYoutubeSearchUrl(title, artist);
-        const embed = inferAssistantTrackEmbed(searchUrl, "");
-        return {
-          title,
-          artist: artist || "Unknown Artist",
-          musicbrainzId: slugId(title, artist),
-          listenUrl: searchUrl,
-          youtubeUrl: embed.youtubeUrl || "",
-          embedSourceKind: embed.embedSourceKind,
-          embedIframeUrl: embed.embedIframeUrl,
-        };
-      }
-
-      const [ytResult, mbResult] = await Promise.all([
-        findYoutubeVideoForRecording({ title, artist }, ytSignal).catch(() => ({
-          kind: "search_fallback" as const,
-          searchUrl: buildYoutubeSearchUrl(title, artist),
-        })),
-        withOptionalTimeout(
-          searchMusicBrainzRecordings({ title, artist, limit: 1, signal: mbSignal }).then(
-            (res) => res.recordings[0] as MusicBrainzRecording | undefined
-          ),
-          MUSICBRAINZ_ENRICH_TIMEOUT_MS,
-        ),
-      ]);
-
-      const youtubeWatchUrl = ytResult.kind === "video" ? ytResult.watchUrl : "";
-      const listenUrl = ytResult.kind === "video" ? ytResult.watchUrl : ytResult.searchUrl;
-      const embed = inferAssistantTrackEmbed(listenUrl, youtubeWatchUrl);
-      const stableId =
-        mbResult?.id ||
-        (ytResult.kind === "video" ? `yt:${ytResult.videoId}` : slugId(title, artist));
-
-      return {
-        title: mbResult?.title || title,
-        artist: mbResult?.artistCredit || artist || "YouTube",
-        releaseYear: mbResult?.firstReleaseDate ? mbResult.firstReleaseDate.slice(0, 4) : "",
-        releaseDate: mbResult?.firstReleaseDate || "",
-        albumTitle: mbResult?.releaseTitles?.[0] ?? "",
-        duration: formatDurationMs(mbResult?.length),
-        musicbrainzId: stableId,
-        musicbrainzUrl: mbResult?.url || "",
-        listenUrl,
-        youtubeUrl: embed.youtubeUrl || youtubeWatchUrl,
-        embedSourceKind: embed.embedSourceKind,
-        embedIframeUrl: embed.embedIframeUrl,
-      };
-    }),
-  );
-
-  const seen = new Set<string>();
-  const tracks: TrackInput[] = [];
-  const resolvedIds: string[] = [];
-  for (const track of resolved) {
-    if (!track) continue;
-    const id = track.musicbrainzId || slugId(track.title, track.artist);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    tracks.push(track);
-    resolvedIds.push(id);
-  }
-  return { tracks, resolvedIds };
 }
 
 async function buildDraftFromStructured(
