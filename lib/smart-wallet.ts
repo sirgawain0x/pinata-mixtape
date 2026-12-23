@@ -3,11 +3,11 @@
 import { createSmartWalletClient, alchemyWalletTransport } from "@alchemy/wallet-apis";
 import { toViemAccount, type ConnectedWallet } from "@privy-io/react-auth";
 import type { LocalAccount } from "viem/accounts";
-import { alchemyPolicyId, chain, getAlchemyRpcUrl } from "./chain";
+import { alchemyPolicyId, chain, getAlchemyWalletTransportConfig } from "./chain";
 
 export async function createAlchemySmartWalletClient(signerWallet: ConnectedWallet) {
   const account = await toViemAccount({ wallet: signerWallet });
-  const transport = alchemyWalletTransport({ url: getAlchemyRpcUrl() });
+  const transport = alchemyWalletTransport(getAlchemyWalletTransportConfig());
   return createSmartWalletClient({
     signer: account as unknown as LocalAccount,
     transport,
@@ -20,7 +20,9 @@ export async function resolveSmartAccountAddress(
   signerWallet: ConnectedWallet
 ): Promise<string | null> {
   const client = await createAlchemySmartWalletClient(signerWallet);
-  const accountList = await client.requestAccount();
+  const accountList = await client.requestAccount({
+    creationHint: { accountType: "sma-b" }
+  });
   return accountList.address ?? null;
 }
 
@@ -35,7 +37,9 @@ export async function sendSmartWalletCalls(
   calls: CallRequest[]
 ): Promise<{ id: string }> {
   const client = await createAlchemySmartWalletClient(signerWallet);
-  const account = await client.requestAccount();
+  const account = await client.requestAccount({
+    creationHint: { accountType: "sma-b" }
+  });
   const result = await client.sendCalls({
     account: account.address,
     calls: calls.map((call) => ({
