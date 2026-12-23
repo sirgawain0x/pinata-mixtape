@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useId, useRef, useState } from "react";
+import { FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLogin, usePrivy } from "@privy-io/react-auth";
 import type { EmbedSourceKind } from "../../lib/embed-sources";
 import {
@@ -18,6 +18,7 @@ import type { MixInput } from "../../lib/mixtapes";
 import { buildYoutubeSearchUrl, isYoutubeSearchUrl } from "../../lib/recording-links";
 import { inferAssistantTrackEmbed } from "../../lib/song-playback";
 import { legacyStreamingEditorNote } from "../../lib/track-playback-policy";
+import { youtubeVideoId } from "../../lib/youtube";
 import type { Mix, Track } from "../mixtape-app";
 import MusicBrainzLookup, { type MbRecording } from "./MusicBrainzLookup";
 import YoutubeSongSearch, { type YoutubeSongMatch } from "./YoutubeSongSearch";
@@ -225,6 +226,22 @@ export default function MixtapeEditor({
 
   useEffect(() => () => aiAbortRef.current?.abort(), []);
 
+  const addedYoutubeVideoIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const track of tracks) {
+      const fromUrl =
+        youtubeVideoId(track.youtubeUrl) ||
+        youtubeVideoId(track.listenUrl) ||
+        youtubeVideoId(track.embedIframeUrl);
+      if (fromUrl) ids.add(fromUrl);
+      if (track.musicbrainzId?.startsWith("yt:")) {
+        const raw = track.musicbrainzId.slice(3).trim();
+        if (raw) ids.add(raw);
+      }
+    }
+    return ids;
+  }, [tracks]);
+
   function addYoutubeMatch(match: YoutubeSongMatch) {
     const nextTrack: EditorFormTrack = {
       ...emptyDraft(),
@@ -238,7 +255,17 @@ export default function MixtapeEditor({
       musicbrainzId: `yt:${match.videoId}`,
       origin: "manual",
     };
-    setTracks((current) => [...current, nextTrack]);
+    setTracks((current) => {
+      const alreadyAdded = current.some((track) => {
+        const existingId =
+          youtubeVideoId(track.youtubeUrl) ||
+          youtubeVideoId(track.listenUrl) ||
+          youtubeVideoId(track.embedIframeUrl) ||
+          (track.musicbrainzId?.startsWith("yt:") ? track.musicbrainzId.slice(3).trim() : "");
+        return existingId === match.videoId;
+      });
+      return alreadyAdded ? current : [...current, nextTrack];
+    });
     setError("");
   }
 
@@ -836,7 +863,11 @@ export default function MixtapeEditor({
               </button>
             </div>
             {finderTab === "youtube" ? (
-              <YoutubeSongSearch onAdd={addYoutubeMatch} onSelectForEdit={applyYoutubeMatch} />
+              <YoutubeSongSearch
+                onAdd={addYoutubeMatch}
+                onSelectForEdit={applyYoutubeMatch}
+                addedVideoIds={addedYoutubeVideoIds}
+              />
             ) : (
               <MusicBrainzLookup onSelect={applyMb} />
             )}

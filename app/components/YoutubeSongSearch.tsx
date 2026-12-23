@@ -19,16 +19,20 @@ export type YoutubeSongMatch = {
 type Props = {
   onAdd: (match: YoutubeSongMatch) => void;
   onSelectForEdit: (match: YoutubeSongMatch) => void;
+  addedVideoIds?: ReadonlySet<string>;
 };
 
 const APP_BASE = "/app";
 
-export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
+export default function YoutubeSongSearch({ onAdd, onSelectForEdit, addedVideoIds }: Props) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<YoutubeSongMatch[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [unconfigured, setUnconfigured] = useState(false);
+  const [localAddedIds, setLocalAddedIds] = useState<Set<string>>(() => new Set());
+  const [justAddedIds, setJustAddedIds] = useState<Set<string>>(() => new Set());
+  const [announcement, setAnnouncement] = useState("");
 
   const debounceTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -204,50 +208,98 @@ export default function YoutubeSongSearch({ onAdd, onSelectForEdit }: Props) {
       ) : null}
       {results.length > 0 ? (
         <ul className="mt-yt-results">
-          {results.map((item) => (
-            <li key={item.videoId} className="mt-yt-result-row">
-              {item.thumbnailUrl ? (
-                <img
-                  src={item.thumbnailUrl}
-                  alt=""
-                  width={64}
-                  height={36}
-                  className="mt-yt-thumb"
-                  loading="lazy"
-                />
-              ) : null}
-              <span className="mt-yt-meta">
-                <strong>{item.title || item.rawTitle}</strong>
-                <small>
-                  {item.artist}
-                  {item.duration ? ` · ${item.duration}` : ""}
-                </small>
-              </span>
-              <span className="mt-yt-actions">
-                <button
-                  type="button"
-                  className="mt-yt-add-button"
-                  onClick={() => {
-                    onAdd(item);
-                  }}
-                >
-                  Add
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => {
-                    onSelectForEdit(item);
-                    setResults([]);
-                    setQuery("");
-                  }}
-                >
-                  Edit
-                </button>
-              </span>
-            </li>
-          ))}
+          {results.map((item) => {
+            const isAdded = addedVideoIds
+              ? addedVideoIds.has(item.videoId)
+              : localAddedIds.has(item.videoId);
+            const justAdded = isAdded && justAddedIds.has(item.videoId);
+            const trackLabel = item.title || item.rawTitle || "track";
+            return (
+              <li key={item.videoId} className="mt-yt-result-row">
+                {item.thumbnailUrl ? (
+                  <img
+                    src={item.thumbnailUrl}
+                    alt=""
+                    width={64}
+                    height={36}
+                    className="mt-yt-thumb"
+                    loading="lazy"
+                  />
+                ) : null}
+                <span className="mt-yt-meta">
+                  <strong>{item.title || item.rawTitle}</strong>
+                  <small>
+                    {item.artist}
+                    {item.duration ? ` · ${item.duration}` : ""}
+                  </small>
+                </span>
+                <span className="mt-yt-actions">
+                  <button
+                    type="button"
+                    className={`mt-yt-add-button${justAdded ? " is-just-added" : ""}`}
+                    data-added={isAdded ? "true" : "false"}
+                    aria-label={
+                      isAdded
+                        ? `${trackLabel} added to playlist`
+                        : `Add ${trackLabel} to playlist`
+                    }
+                    title={isAdded ? "Added to playlist" : "Add to playlist"}
+                    onClick={() => {
+                      if (isAdded) return;
+                      onAdd(item);
+                      if (!addedVideoIds) {
+                        setLocalAddedIds((prev) => new Set(prev).add(item.videoId));
+                      }
+                      setJustAddedIds((prev) => new Set(prev).add(item.videoId));
+                      setAnnouncement(`Added ${trackLabel} to playlist.`);
+                    }}
+                  >
+                    <span className="mt-yt-icon-stack" aria-hidden="true">
+                      <svg
+                        className="mt-yt-icon mt-yt-icon-plus"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 5v14M5 12h14" />
+                      </svg>
+                      <svg
+                        className="mt-yt-icon mt-yt-icon-check"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path pathLength={1} d="M5 12.5l4.5 4.5L19 7.5" />
+                      </svg>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      onSelectForEdit(item);
+                      setResults([]);
+                      setQuery("");
+                    }}
+                  >
+                    Edit
+                  </button>
+                </span>
+              </li>
+            );
+          })}
         </ul>
+      ) : null}
+      {announcement ? (
+        <span className="mt-sr-only" role="status" aria-live="polite">
+          {announcement}
+        </span>
       ) : null}
     </section>
   );
