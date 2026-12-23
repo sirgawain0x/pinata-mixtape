@@ -1,3 +1,4 @@
+import { slugifyMixTitle } from "./playlist-details";
 import { inferAssistantTrackEmbed } from "./song-playback";
 import type { MixInput, TrackInput } from "./mixtapes";
 
@@ -15,14 +16,14 @@ function uniqueRecordingIds(ids: string[]): string[] {
   return out;
 }
 
-function previousRecordingIds(previous: MixInput | null | undefined): string[] {
+function previousRecordingIds(previous: Partial<MixInput> | null | undefined): string[] {
   return uniqueRecordingIds(
     (previous?.tracks ?? []).map((track) => track.musicbrainzId ?? "").filter(Boolean)
   );
 }
 
 export function applyPlaylistTrackChange(
-  previous: MixInput | null | undefined,
+  previous: Partial<MixInput> | null | undefined,
   trackChange: PlaylistTrackChange,
   recordingIds: string[],
   removeRecordingIds: string[]
@@ -69,9 +70,10 @@ export function applyAssistantEmbedsToTracks(tracks: TrackInput[]): TrackInput[]
 }
 
 export function mergePlaylistDraft(
-  previous: MixInput | null | undefined,
+  previous: Partial<MixInput> | null | undefined,
   next: MixInput,
-  recordingIds: string[]
+  recordingIds: string[],
+  options?: { defaultCreatorName?: string }
 ): MixInput {
   const previousTracks = previous?.tracks ?? [];
   const nextTracks = next.tracks ?? [];
@@ -82,15 +84,33 @@ export function mergePlaylistDraft(
       return track ? [track] : [];
     })
   );
+  const title = next.title?.trim() || previous?.title?.trim() || next.title;
   const nextCreators = next.creators?.map((name) => name.trim()).filter(Boolean) ?? [];
   const previousCreators = previous?.creators?.map((name) => name.trim()).filter(Boolean) ?? [];
+  const defaultCreator = options?.defaultCreatorName?.trim();
+  const creators = nextCreators.length
+    ? nextCreators
+    : previousCreators.length
+      ? previousCreators
+      : defaultCreator
+        ? [defaultCreator]
+        : [];
+  const vibe = next.vibe?.trim() || previous?.vibe || "";
+  const useCase = next.useCase?.trim() || previous?.useCase || "";
+  const djPersona = next.djPersona?.trim() || previous?.djPersona || "";
+  const rawSlug = next.slug?.trim() || previous?.slug?.trim() || "";
+  const slug = rawSlug ? slugifyMixTitle(rawSlug) : title?.trim() ? slugifyMixTitle(title) : "";
   return {
     ...next,
-    title: next.title?.trim() || previous?.title || next.title,
+    title,
     description: next.description?.trim() || previous?.description || "",
     genre: next.genre?.trim() || previous?.genre || "",
     sourceUrl: next.sourceUrl?.trim() || previous?.sourceUrl || "",
-    creators: nextCreators.length ? nextCreators : previousCreators,
+    vibe,
+    useCase,
+    djPersona,
+    slug,
+    creators,
     tracks,
   };
 }

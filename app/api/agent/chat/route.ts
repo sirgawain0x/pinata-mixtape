@@ -128,6 +128,7 @@ export async function POST(request: Request) {
 
   const remainingTimeoutMs = () =>
     Math.min(AI_GATEWAY_TIMEOUT_MS, Math.max(1_000, deadlineAt - Date.now()));
+  const defaultCreatorName = creator?.displayName?.trim() || undefined;
 
   try {
     if (isHermesMixtapeConfigured()) {
@@ -149,7 +150,7 @@ export async function POST(request: Request) {
               youtubeUrl: s.youtubeUrl,
             })),
           },
-          { signal: overallSignal, user: identity.user, previousDraft }
+          { signal: overallSignal, user: identity.user, previousDraft, defaultCreatorName }
         );
         return appendGuestCookie(
           Response.json({
@@ -169,7 +170,7 @@ export async function POST(request: Request) {
           parsed.data.messages,
           overallSignal,
           previousDraft,
-          { timeoutMs: remainingTimeoutMs() }
+          { timeoutMs: remainingTimeoutMs(), defaultCreatorName }
         );
         return appendGuestCookie(
           Response.json({
@@ -187,7 +188,7 @@ export async function POST(request: Request) {
       parsed.data.messages,
       overallSignal,
       previousDraft,
-      { timeoutMs: remainingTimeoutMs() }
+      { timeoutMs: remainingTimeoutMs(), defaultCreatorName }
     );
     return appendGuestCookie(
       Response.json({

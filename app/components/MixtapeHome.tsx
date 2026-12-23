@@ -211,7 +211,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
         {creator ? <Link href="/?page=me">Library</Link> : <button type="button" onClick={requestSignIn}>Sign in</button>}
       </nav>
     </div> : null}
-    {creator && editor ? <MixtapeEditor mix={editor.mix} initialDraft={editor.draft} onClose={() => setEditor(null)} onSaved={saved}/> : null}
+    {creator && editor ? <MixtapeEditor mix={editor.mix} initialDraft={editor.draft} defaultCreatorName={creator.displayName} onClose={() => setEditor(null)} onSaved={saved}/> : null}
     {assistantOpen ? <PlaylistAssistant signedIn={signedIn} initialPrompt={assistantInitialPrompt}
       onClose={() => { setAssistantOpen(false); setAssistantInitialPrompt(""); }}
       onReview={(draft) => { setAssistantOpen(false); setEditor({ mix: null, draft }); }}

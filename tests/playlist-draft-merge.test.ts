@@ -77,6 +77,8 @@ test("applyAssistantEmbedsToTracks keeps YouTube search links as link_only", () 
 
 test("previousDraft schema rejects unknown fields and oversized track lists", () => {
   assert(previousDraftSchema.safeParse({ title: "Ok", tracks: [] }).success);
+  assert(previousDraftSchema.safeParse({ title: "", tracks: [{ title: "One", artist: "A" }] }).success);
+  assert(previousDraftSchema.safeParse({ tracks: [{ title: "One", artist: "A" }] }).success);
   assert(!previousDraftSchema.safeParse({ title: "Ok", extra: true }).success);
   assert(
     !previousDraftSchema.safeParse({
@@ -87,4 +89,58 @@ test("previousDraft schema rejects unknown fields and oversized track lists", ()
       })),
     }).success
   );
+});
+
+test("mergePlaylistDraft fills and preserves vibe, useCase, djPersona, slug, and defaultCreatorName", () => {
+  const first = mergePlaylistDraft(
+    null,
+    {
+      title: "Neon Rooftop!",
+      description: "Golden hour grooves.",
+      genre: "House",
+      vibe: "Warm sunset into night",
+      useCase: "Rooftop hangout",
+      djPersona: "Chrome Cassette",
+      tracks: [track("mb-1", "One")],
+    },
+    ["mb-1"],
+    { defaultCreatorName: "DJ Gawain" }
+  );
+  assert.equal(first.vibe, "Warm sunset into night");
+  assert.equal(first.useCase, "Rooftop hangout");
+  assert.equal(first.djPersona, "Chrome Cassette");
+  assert.equal(first.slug, "neon-rooftop");
+  assert.deepEqual(first.creators, ["DJ Gawain"]);
+
+  assert.equal(
+    previousDraftSchema.safeParse({
+      title: first.title,
+      description: first.description,
+      creators: first.creators,
+      genre: first.genre,
+      sourceUrl: first.sourceUrl,
+      vibe: first.vibe,
+      useCase: first.useCase,
+      djPersona: first.djPersona,
+      slug: first.slug,
+      tracks: first.tracks?.map(({ title, artist, musicbrainzId, listenUrl }) => ({
+        title,
+        artist,
+        musicbrainzId,
+        listenUrl,
+      })),
+    }).success,
+    true
+  );
+
+  const refined = mergePlaylistDraft(
+    first,
+    { title: "Neon Rooftop!", tracks: [] },
+    ["mb-1"]
+  );
+  assert.equal(refined.vibe, "Warm sunset into night");
+  assert.equal(refined.useCase, "Rooftop hangout");
+  assert.equal(refined.djPersona, "Chrome Cassette");
+  assert.equal(refined.slug, "neon-rooftop");
+  assert.deepEqual(refined.creators, ["DJ Gawain"]);
 });

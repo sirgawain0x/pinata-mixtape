@@ -99,6 +99,7 @@ export async function POST(request: Request) {
 
   const remainingTimeoutMs = () =>
     Math.min(AI_GATEWAY_TIMEOUT_MS, Math.max(1_000, deadlineAt - Date.now()));
+  const defaultCreatorName = creator?.displayName?.trim() || undefined;
 
   try {
     const previousDraft = parsed.data.previousDraft ?? null;
@@ -108,7 +109,7 @@ export async function POST(request: Request) {
           parsed.data.messages,
           overallSignal,
           previousDraft,
-          { user: identity.user }
+          { user: identity.user, defaultCreatorName }
         );
         return appendGuestCookie(Response.json({ ...result, agent: "mixtape-agent" }));
       } catch (hermesError) {
@@ -122,7 +123,7 @@ export async function POST(request: Request) {
           parsed.data.messages,
           overallSignal,
           previousDraft,
-          { timeoutMs: remainingTimeoutMs() }
+          { timeoutMs: remainingTimeoutMs(), defaultCreatorName }
         );
         return appendGuestCookie(Response.json({ ...fallback, agent: "ai-gateway-fallback" }));
       }
@@ -132,7 +133,7 @@ export async function POST(request: Request) {
       parsed.data.messages,
       overallSignal,
       previousDraft,
-      { timeoutMs: remainingTimeoutMs() }
+      { timeoutMs: remainingTimeoutMs(), defaultCreatorName }
     );
     return appendGuestCookie(Response.json({ ...result, agent: "ai-gateway" }));
   } catch (error) {

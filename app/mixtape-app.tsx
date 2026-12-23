@@ -979,6 +979,7 @@ export default function MixtapeApp({
               {editorOpen ? (
                 <MixtapeEditor
                   mix={editorMix}
+                  defaultCreatorName={creator?.displayName}
                   onClose={() => setEditorOpen(false)}
                   onSaved={handleMixSaved}
                 />

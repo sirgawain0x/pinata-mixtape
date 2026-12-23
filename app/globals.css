@@ -3413,3 +3413,98 @@ a:not(:where(#privy-dialog, #privy-dialog *)).mix-card:hover {
 .station-editor {
   overflow-wrap: anywhere;
 }
+
+.editor-ai-bar {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  margin-bottom: 16px;
+  border: 1px solid rgba(0, 245, 160, 0.3);
+  border-radius: 10px;
+  background: rgba(0, 245, 160, 0.06);
+}
+.editor-ai-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.editor-ai-row input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.editor-ai-regenerate {
+  background: transparent;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+  color: var(--mint, #00f5a0);
+}
+.editor-ai-regenerate:hover {
+  background: rgba(0, 245, 160, 0.14);
+}
+.editor-ai-status {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--mint, #00f5a0);
+}
+.editor-disclosure {
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  border-radius: 10px;
+  margin: 12px 0;
+}
+.editor-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-weight: 600;
+  list-style: none;
+}
+.editor-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.editor-disclosure > summary > span:first-child::before {
+  content: "▸ ";
+  color: var(--mint, #00f5a0);
+}
+.editor-disclosure[open] > summary > span:first-child::before {
+  content: "▾ ";
+}
+.editor-disclosure-meta {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--muted, rgba(255, 255, 255, 0.72));
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.editor-disclosure-body {
+  padding: 4px 14px 14px;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+}
+.editor-field-hint {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--muted, rgba(255, 255, 255, 0.68));
+}
+.editor-checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin: 12px 0;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.editor-checkbox-field input[type="checkbox"] {
+  accent-color: var(--mint, #00f5a0);
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin: 0;
+}

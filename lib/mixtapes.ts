@@ -1,6 +1,7 @@
 import { preferredRecordingLink, recordingEmbedUrl } from "./recording-links";
 import { youtubeVideoId } from "./youtube";
-import { parsePlaylistDetails } from "./playlist-details";
+import { parsePlaylistDetails, SLUG_REGEX, slugifyMixTitle } from "./playlist-details";
+export { slugifyMixTitle };
 import { parseAllowedEmbedUrl, resolveEmbedSourceKind, type EmbedSourceKind } from "./embed-sources";
 import { isCreativeTvConfigured, parseCreativeTvUrl, resolvePlaybackByAssetId } from "./creative-tv";
 import { searchMusicBrainzRecordings } from "./musicbrainz";
@@ -249,20 +250,6 @@ function buildMusicBrainzSearchUrl(title: string, artist: string): string {
   const query = [title, artist].filter(Boolean).join(" ");
   if (!query) return "";
   return `https://musicbrainz.org/search?query=${encodeURIComponent(query)}&type=recording&method=indexed`;
-}
-
-const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
-
-export function slugifyMixTitle(title: string): string {
-  const base = title
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  if (base.length >= 3 && SLUG_REGEX.test(base)) return base;
-  const padded = (base || "tape").padEnd(3, "0").slice(0, 48);
-  return padded.replace(/^-+|-+$/g, "") || "tape";
 }
 
 export async function ensureUniqueMixSlug(base: string, excludeMixId?: number): Promise<string> {

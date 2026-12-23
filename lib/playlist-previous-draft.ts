@@ -20,11 +20,15 @@ const trackInputSchema = z.object({
 
 export const previousDraftSchema = z
   .object({
-    title: z.string().min(1).max(160),
+    title: z.string().max(160).optional(),
     description: z.string().max(1000).optional(),
     creators: z.array(z.string().max(120)).max(20).optional(),
     genre: z.string().max(80).optional(),
     sourceUrl: z.string().max(2048).optional(),
+    vibe: z.string().max(160).optional(),
+    useCase: z.string().max(160).optional(),
+    djPersona: z.string().max(80).optional(),
+    slug: z.string().max(80).optional(),
     tracks: z.array(trackInputSchema).max(100).optional(),
   })
   .strict();
