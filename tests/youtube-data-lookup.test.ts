@@ -9,8 +9,10 @@ import {
   findYoutubeVideoForRecording,
   parseYoutubeDurationSeconds,
   parseYoutubeSearchResponse,
+  parseYoutubeTrackTitle,
   pickBestYoutubeSearchItem,
   scoreYoutubeSearchCandidate,
+  searchYoutubeSongs,
 } from "../lib/youtube-data-lookup-core";
 
 test("buildYoutubeDataSearchQuery joins artist and title", () => {
@@ -157,4 +159,67 @@ test("YOUTUBE_API_KEY stays out of client components", () => {
   }
   walk(root);
   assert.deepEqual(offenders, []);
+});
+
+test("parseYoutubeTrackTitle splits artist/title and strips official suffixes", () => {
+  assert.deepEqual(
+    parseYoutubeTrackTitle("Stardust - Music Sounds Better With You (Official Video)", "StardustVEVO"),
+    { artist: "Stardust", title: "Music Sounds Better With You" }
+  );
+  assert.deepEqual(
+    parseYoutubeTrackTitle("Teardrop (Official Audio)", "Massive Attack - Topic"),
+    { artist: "Massive Attack", title: "Teardrop" }
+  );
+});
+
+test("searchYoutubeSongs returns unconfigured cleanly without API key", async () => {
+  const previous = process.env.YOUTUBE_API_KEY;
+  delete process.env.YOUTUBE_API_KEY;
+  try {
+    const res = await searchYoutubeSongs("Daft Punk");
+    assert.deepEqual(res, { results: [], configured: false });
+  } finally {
+    if (previous) process.env.YOUTUBE_API_KEY = previous;
+  }
+});
+
+test("searchYoutubeSongs parses mocked YouTube search + duration response", async (t) => {
+  const previous = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = "test-key";
+  t.mock.method(globalThis, "fetch", async (input: URL | string) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("/videos")) {
+      return Response.json({
+        items: [{ id: "FQlAEiCb8m0", contentDetails: { duration: "PT4M21S" } }],
+      });
+    }
+    return Response.json({
+      items: [
+        {
+          id: { videoId: "FQlAEiCb8m0" },
+          snippet: {
+            title: "Stardust - Music Sounds Better With You (Official Video)",
+            channelTitle: "StardustVEVO",
+            thumbnails: { medium: { url: "https://i.ytimg.com/vi/FQlAEiCb8m0/mqdefault.jpg" } },
+          },
+        },
+        {
+          id: { videoId: "karaoke9999" },
+          snippet: { title: "Music Sounds Better Karaoke Version", channelTitle: "Karaoke" },
+        },
+      ],
+    });
+  });
+  try {
+    const res = await searchYoutubeSongs("Stardust Music Sounds Better", { limit: 4 });
+    assert.equal(res.configured, true);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.results[0].videoId, "FQlAEiCb8m0");
+    assert.equal(res.results[0].artist, "Stardust");
+    assert.equal(res.results[0].title, "Music Sounds Better With You");
+    assert.equal(res.results[0].duration, "4:21");
+  } finally {
+    if (previous) process.env.YOUTUBE_API_KEY = previous;
+    else delete process.env.YOUTUBE_API_KEY;
+  }
 });

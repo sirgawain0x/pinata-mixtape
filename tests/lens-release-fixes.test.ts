@@ -9,6 +9,7 @@ import {
 } from "../lib/lens-post-content";
 import { requireSignedInForLensAccountLookup } from "../lib/lens-account-access";
 import { switchWalletToLensChain } from "../lib/lens-wallet";
+import { CREATIVE_PLATFORM_LENS_DEFAULTS, MIXTAPE_LENS } from "../lib/lens-config";
 
 test("post content uses one Lens-safe character limit", () => {
   assert.equal(LENS_POST_MAX_CHARACTERS, 2000);
@@ -56,4 +57,13 @@ test("switchChain rejection surfaces a clear Lens network message", async () => 
       ),
     /Could not switch your wallet to Lens: User rejected the request\./
   );
+});
+
+test("MIXTAPE_LENS consolidates onto Creative Platform App and public feed", () => {
+  assert.equal(CREATIVE_PLATFORM_LENS_DEFAULTS.app, "0x3412C2509EeF4f9A133E6D3638B9B3c06fc30111");
+  assert.equal(CREATIVE_PLATFORM_LENS_DEFAULTS.feed, "0x3c336f772167d789d8f781a7002c33451120D74D");
+  assert.equal(MIXTAPE_LENS.app, "0x3412C2509EeF4f9A133E6D3638B9B3c06fc30111");
+  assert.equal(MIXTAPE_LENS.feed, "0x3c336f772167d789d8f781a7002c33451120D74D");
+  assert.equal(MIXTAPE_LENS.graph, "0x2B36706E8E352a273c34D108A5854A55cb2302A6");
+  assert.equal(MIXTAPE_LENS.sponsorship, null);
 });

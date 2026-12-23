@@ -21,9 +21,193 @@ export type YoutubeLookupResult =
 
 type YoutubeApiItem = {
   id?: { videoId?: string };
-  snippet?: { title?: string; channelTitle?: string };
+  snippet?: {
+    title?: string;
+    channelTitle?: string;
+    thumbnails?: {
+      high?: { url?: string };
+      medium?: { url?: string };
+      default?: { url?: string };
+    };
+  };
   contentDetails?: { duration?: string };
 };
+
+export type YoutubeSongSearchResult = {
+  videoId: string;
+  watchUrl: string;
+  embedUrl: string;
+  title: string;
+  rawTitle: string;
+  artist: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  duration: string;
+  durationSeconds: number | null;
+};
+
+type SearchCacheEntry = {
+  expiresAt: number;
+  results: YoutubeSongSearchResult[];
+};
+
+const SEARCH_CACHE_TTL_MS = 15 * 60_000;
+const searchCache = new Map<string, SearchCacheEntry>();
+const searchCacheOrder: string[] = [];
+
+function rememberSearchCache(cacheKey: string, results: YoutubeSongSearchResult[]) {
+  if (searchCache.has(cacheKey)) {
+    searchCache.set(cacheKey, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, results });
+    return;
+  }
+  searchCache.set(cacheKey, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, results });
+  searchCacheOrder.push(cacheKey);
+  while (searchCacheOrder.length > MAX_CACHE_ENTRIES) {
+    const oldest = searchCacheOrder.shift();
+    if (oldest) searchCache.delete(oldest);
+  }
+}
+
+function formatDurationSeconds(seconds: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+const NOISE_SUFFIX_RE =
+  /\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+visualizer|official\s+lyric\s+video|lyric\s+video|lyrics|audio|music\s+video|visualizer|hd|4k|hq|remastered(?:\s+\d{4})?)\s*[\)\]]\s*/gi;
+
+export function parseYoutubeTrackTitle(
+  rawTitle: string,
+  channelTitle: string
+): { title: string; artist: string } {
+  const cleanedChannel = channelTitle.replace(/\s*-\s*Topic\s*$/i, "").replace(/VEVO$/i, "").trim();
+  const decoded = rawTitle
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+  const stripped = decoded.replace(NOISE_SUFFIX_RE, " ").replace(/\s+/g, " ").trim();
+  const match = /^(.{1,80}?)\s*(?:[-–—|])\s*(.{1,120})$/.exec(stripped);
+  if (match) {
+    const artist = match[1].trim();
+    const title = match[2].trim();
+    if (artist && title) return { artist, title };
+  }
+  return {
+    title: stripped || decoded,
+    artist: cleanedChannel || "YouTube",
+  };
+}
+
+export async function searchYoutubeSongs(
+  query: string,
+  options: { limit?: number; signal?: AbortSignal } = {}
+): Promise<{ results: YoutubeSongSearchResult[]; configured: boolean }> {
+  const normalizedQuery = query.trim().replace(/\s+/g, " ").slice(0, 160);
+  if (!normalizedQuery) return { results: [], configured: Boolean(readYoutubeApiKey()) };
+
+  const apiKey = readYoutubeApiKey();
+  if (!apiKey) return { results: [], configured: false };
+
+  const limit = Math.min(Math.max(Math.floor(options.limit ?? 6), 1), 10);
+  const cacheKey = JSON.stringify([normalizedQuery.toLowerCase(), limit]);
+  const cached = searchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { results: cached.results, configured: true };
+  }
+
+  const fetchItems = async (withMusicCategory: boolean): Promise<YoutubeApiItem[]> => {
+    const url = new URL(YOUTUBE_SEARCH_URL);
+    const params: Record<string, string> = {
+      part: "snippet",
+      type: "video",
+      videoEmbeddable: "true",
+      maxResults: String(Math.min(limit + 2, 10)),
+      q: normalizedQuery,
+      key: apiKey,
+    };
+    if (withMusicCategory) params.videoCategoryId = "10";
+    url.search = new URLSearchParams(params).toString();
+    const timeout = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
+    const lookupSignal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const response = await fetchWithTimeout(url, { signal: lookupSignal }, LOOKUP_TIMEOUT_MS);
+    if (!response.ok) return [];
+    return parseYoutubeSearchResponse(await response.json());
+  };
+
+  try {
+    let items = await fetchItems(true);
+    if (items.length === 0) {
+      items = await fetchItems(false);
+    }
+
+    const validItems = items.filter((item) => {
+      const id = item.id?.videoId;
+      if (!id || !youtubeVideoId(`https://youtu.be/${id}`)) return false;
+      const combined = `${item.snippet?.title ?? ""} ${item.snippet?.channelTitle ?? ""}`.toLowerCase();
+      return !KARAOKE_PATTERN.test(combined);
+    });
+
+    const videoIds = validItems.map((item) => item.id!.videoId!);
+    if (videoIds.length > 0) {
+      const detailsUrl = new URL(YOUTUBE_VIDEOS_URL);
+      detailsUrl.search = new URLSearchParams({
+        part: "contentDetails",
+        id: videoIds.join(","),
+        key: apiKey,
+      }).toString();
+      const timeout = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
+      const lookupSignal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      const details = await fetchWithTimeout(detailsUrl, { signal: lookupSignal }, LOOKUP_TIMEOUT_MS)
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null) as { items?: { id: string; contentDetails?: YoutubeApiItem["contentDetails"] }[] } | null;
+      const byId = new Map(details?.items?.map((item) => [item.id, item.contentDetails]));
+      for (const item of validItems) {
+        if (item.id?.videoId) item.contentDetails = byId.get(item.id.videoId);
+      }
+    }
+
+    const results: YoutubeSongSearchResult[] = validItems.slice(0, limit).map((item) => {
+      const videoId = item.id!.videoId!;
+      const rawTitle = item.snippet?.title ?? "";
+      const channelTitle = item.snippet?.channelTitle ?? "";
+      const parsed = parseYoutubeTrackTitle(rawTitle, channelTitle);
+      const durationSeconds = parseYoutubeDurationSeconds(item.contentDetails?.duration);
+      const thumbnailUrl =
+        item.snippet?.thumbnails?.medium?.url ??
+        item.snippet?.thumbnails?.high?.url ??
+        item.snippet?.thumbnails?.default?.url ??
+        `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+      return {
+        videoId,
+        watchUrl: watchUrlForVideoId(videoId),
+        embedUrl: `https://www.youtube.com/embed/${videoId}`,
+        title: parsed.title,
+        rawTitle,
+        artist: parsed.artist,
+        channelTitle,
+        thumbnailUrl,
+        duration: formatDurationSeconds(durationSeconds),
+        durationSeconds,
+      };
+    });
+
+    rememberSearchCache(cacheKey, results);
+    return { results, configured: true };
+  } catch {
+    return { results: [], configured: true };
+  }
+}
 
 const cache = new Map<string, string>();
 const cacheOrder: string[] = [];

@@ -6,6 +6,8 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { ReactNode } from "react";
 import { queryClient } from "../config";
 import { MIXTAPE_PRIVY_LOGIN_METHODS } from "../lib/privy-client-config";
+import { LensSessionProvider } from "./context/LensSessionContext";
+import { ConnectLensModal } from "./components/ConnectLensModal";
 
 type Props = {
   children: ReactNode;
@@ -13,11 +15,12 @@ type Props = {
 
 export function Providers({ children }: Props) {
   const privyAppId = process.env.NEXT_PUBLIC_PRIVY_APP_ID || "missing-privy-app-id";
+  const privyClientId = process.env.NEXT_PUBLIC_PRIVY_CLIENT_ID?.trim() || undefined;
 
-  // Use the default web configuration. A stale app client ID blocks Privy startup.
   return (
     <PrivyProvider
       appId={privyAppId}
+      clientId={privyClientId}
       config={{
         walletConnectCloudProjectId: process.env.NEXT_PUBLIC_WC_PROJECT_ID || undefined,
         supportedChains: [base, mainnet, lens],
@@ -25,8 +28,8 @@ export function Providers({ children }: Props) {
           accentColor: "#00f5a0",
           theme: "dark",
           logo: "/app/mixtape/mark.svg",
-          landingHeader: "Welcome to Mixtape",
-          loginMessage: "Your music. Your people. Your next discovery.",
+          landingHeader: "Welcome to Creative Platform",
+          loginMessage: "Your music. Your video. One Creative login.",
           showWalletLoginFirst: false,
         },
         embeddedWallets: {
@@ -38,7 +41,10 @@ export function Providers({ children }: Props) {
       }}
     >
       <QueryClientProvider client={queryClient}>
-        {children}
+        <LensSessionProvider>
+          {children}
+          <ConnectLensModal />
+        </LensSessionProvider>
       </QueryClientProvider>
     </PrivyProvider>
   );

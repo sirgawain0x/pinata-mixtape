@@ -24,7 +24,7 @@ test("isHermesMixtapeConfigured and isAiGatewayConfigured respond to HERMES_API_
   assert.equal(isAiGatewayConfigured(), true);
 });
 
-test("callHermesMixtapeChat hits /v1/chat/completions with model mixtape-agent", async () => {
+test("callHermesMixtapeChat hits /p/mixtape-agent/v1/chat/completions with model mixtape-agent", async () => {
   process.env.HERMES_API_KEY = "hermes-test-key";
   process.env.HERMES_SWARM_URL = "https://swarm.example.com/";
 
@@ -46,10 +46,14 @@ test("callHermesMixtapeChat hits /v1/chat/completions with model mixtape-agent",
     );
   }) as unknown as typeof fetch;
 
-  const res = await callHermesMixtapeChat([{ role: "user", content: "Curate chillwave" }]);
-  assert.equal(capturedUrl, "https://swarm.example.com/v1/chat/completions");
+  const res = await callHermesMixtapeChat(
+    [{ role: "user", content: "Curate chillwave" }],
+    { user: "creator:0xabc" },
+  );
+  assert.equal(capturedUrl, "https://swarm.example.com/p/mixtape-agent/v1/chat/completions");
   assert.equal(capturedAuth, "Bearer hermes-test-key");
   assert.equal(capturedBody.model, "mixtape-agent");
+  assert.equal(capturedBody.user, "creator:0xabc");
   assert.equal(res.model, "mixtape-agent");
   assert.equal(res.content, "Curated 3 tracks on Base.");
 });

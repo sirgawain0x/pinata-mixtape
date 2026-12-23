@@ -5,13 +5,34 @@ import type { MixInput, TrackInput } from "./mixtapes";
 
 const DEFAULT_HERMES_SWARM_URL = "https://hermes-swarm-3ortoh2aiq-ue.a.run.app";
 
+export const HERMES_MIXTAPE_PROFILE = "mixtape-agent";
+
 export type HermesChatMessage = {
   role: "system" | "user" | "assistant";
   content: string;
 };
 
+export type HermesCatalogMix = {
+  id: number;
+  slug: string | null;
+  title: string;
+  genre?: string;
+  tracks: Array<{ title: string; artist: string }>;
+};
+
+export type HermesCatalogSong = {
+  id: number;
+  title: string;
+  artist: string;
+  youtubeUrl?: string;
+};
+
 export function getHermesSwarmUrl(): string {
   return (process.env.HERMES_SWARM_URL?.trim() || DEFAULT_HERMES_SWARM_URL).replace(/\/+$/, "");
+}
+
+export function getHermesMixtapeEndpoint(): string {
+  return `${getHermesSwarmUrl()}/p/${HERMES_MIXTAPE_PROFILE}/v1/chat/completions`;
 }
 
 export function isHermesMixtapeConfigured(): boolean {
@@ -27,7 +48,7 @@ export async function callHermesMixtapeChat(
     throw new Error("HERMES_API_KEY is not configured.");
   }
 
-  const endpoint = `${getHermesSwarmUrl()}/v1/chat/completions`;
+  const endpoint = getHermesMixtapeEndpoint();
   const response = await fetch(endpoint, {
     method: "POST",
     headers: {
@@ -35,7 +56,7 @@ export async function callHermesMixtapeChat(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "mixtape-agent",
+      model: HERMES_MIXTAPE_PROFILE,
       messages,
       stream: false,
       ...(options?.user ? { user: options.user } : {}),
@@ -59,7 +80,7 @@ export async function callHermesMixtapeChat(
 
   return {
     content,
-    model: parsed.model || "mixtape-agent",
+    model: parsed.model || HERMES_MIXTAPE_PROFILE,
   };
 }
 
@@ -88,10 +109,177 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
+function formatDurationMs(durationMs?: number | null): string {
+  if (!durationMs || durationMs <= 0) return "";
+  return `${Math.floor(durationMs / 60000)}:${String(Math.floor(durationMs / 1000) % 60).padStart(2, "0")}`;
+}
+
+function slugId(title: string, artist: string): string {
+  const clean = `${artist}-${title}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return `q:${clean || "track"}`;
+}
+
+async function resolveSongQueriesYouTubeFirst(
+  rawQueries: unknown[],
+  signal?: AbortSignal,
+): Promise<{ tracks: TrackInput[]; resolvedIds: string[] }> {
+  const [
+    { searchMusicBrainzRecordings },
+    { findYoutubeVideoForRecording },
+    { buildYoutubeSearchUrl },
+    { inferAssistantTrackEmbed },
+  ] = await Promise.all([
+    import("./musicbrainz"),
+    import("./youtube-data-lookup-core"),
+    import("./recording-links"),
+    import("./song-playback"),
+  ]);
+
+  const deadline = AbortSignal.timeout(7_000);
+  const lookupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+
+  const normalizedQueries = rawQueries
+    .slice(0, 6)
+    .flatMap((q) => {
+      if (!q || typeof q !== "object") return [];
+      const rec = q as { title?: unknown; artist?: unknown };
+      const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 160) : "";
+      const artist = typeof rec.artist === "string" ? rec.artist.trim().slice(0, 120) : "";
+      return title ? [{ title, artist }] : [];
+    });
+
+  const resolved = await Promise.all(
+    normalizedQueries.map(async ({ title, artist }): Promise<TrackInput | null> => {
+      if (lookupSignal.aborted) {
+        const searchUrl = buildYoutubeSearchUrl(title, artist);
+        const embed = inferAssistantTrackEmbed(searchUrl, "");
+        return {
+          title,
+          artist: artist || "Unknown Artist",
+          musicbrainzId: slugId(title, artist),
+          listenUrl: searchUrl,
+          youtubeUrl: embed.youtubeUrl || "",
+          embedSourceKind: embed.embedSourceKind,
+          embedIframeUrl: embed.embedIframeUrl,
+        };
+      }
+
+      const [ytResult, mbResult] = await Promise.all([
+        findYoutubeVideoForRecording({ title, artist }, lookupSignal).catch(() => ({
+          kind: "search_fallback" as const,
+          searchUrl: buildYoutubeSearchUrl(title, artist),
+        })),
+        searchMusicBrainzRecordings({ title, artist, limit: 1 })
+          .then((res) => res.recordings[0] as MusicBrainzRecording | undefined)
+          .catch(() => undefined),
+      ]);
+
+      const youtubeWatchUrl = ytResult.kind === "video" ? ytResult.watchUrl : "";
+      const listenUrl = ytResult.kind === "video" ? ytResult.watchUrl : ytResult.searchUrl;
+      const embed = inferAssistantTrackEmbed(listenUrl, youtubeWatchUrl);
+      const stableId =
+        mbResult?.id ||
+        (ytResult.kind === "video" ? `yt:${ytResult.videoId}` : slugId(title, artist));
+
+      return {
+        title: mbResult?.title || title,
+        artist: mbResult?.artistCredit || artist || "YouTube",
+        releaseYear: mbResult?.firstReleaseDate ? mbResult.firstReleaseDate.slice(0, 4) : "",
+        releaseDate: mbResult?.firstReleaseDate || "",
+        albumTitle: mbResult?.releaseTitles?.[0] ?? "",
+        duration: formatDurationMs(mbResult?.length),
+        musicbrainzId: stableId,
+        musicbrainzUrl: mbResult?.url || "",
+        listenUrl,
+        youtubeUrl: embed.youtubeUrl || youtubeWatchUrl,
+        embedSourceKind: embed.embedSourceKind,
+        embedIframeUrl: embed.embedIframeUrl,
+      };
+    }),
+  );
+
+  const seen = new Set<string>();
+  const tracks: TrackInput[] = [];
+  const resolvedIds: string[] = [];
+  for (const track of resolved) {
+    if (!track) continue;
+    const id = track.musicbrainzId || slugId(track.title, track.artist);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    tracks.push(track);
+    resolvedIds.push(id);
+  }
+  return { tracks, resolvedIds };
+}
+
+async function buildDraftFromStructured(
+  structured: Record<string, unknown>,
+  previousDraft: MixInput | null,
+  signal?: AbortSignal,
+): Promise<{ reply: string; draft: MixInput | null; resolvedTracks: TrackInput[] }> {
+  const reply =
+    typeof structured.reply === "string" && structured.reply.trim()
+      ? structured.reply.trim().slice(0, 2000)
+      : "Updated your mixtape draft.";
+
+  const songQueries = Array.isArray(structured.songQueries) ? structured.songQueries.slice(0, 6) : [];
+  const rawPlaylist =
+    structured.playlist && typeof structured.playlist === "object" && !Array.isArray(structured.playlist)
+      ? (structured.playlist as Record<string, unknown>)
+      : null;
+
+  const { tracks, resolvedIds } = songQueries.length
+    ? await resolveSongQueriesYouTubeFirst(songQueries, signal)
+    : { tracks: [], resolvedIds: [] };
+
+  if (!rawPlaylist || typeof rawPlaylist.title !== "string" || !rawPlaylist.title.trim()) {
+    return { reply, draft: null, resolvedTracks: tracks };
+  }
+
+  const [{ parsePlaylistDetails }, { applyPlaylistTrackChange, mergePlaylistDraft }] =
+    await Promise.all([import("./playlist-details"), import("./playlist-draft-merge")]);
+
+  const playlistInput = {
+    title: String(rawPlaylist.title).trim().slice(0, 160),
+    description: typeof rawPlaylist.description === "string" ? rawPlaylist.description.slice(0, 1000) : "",
+    creators: Array.isArray(rawPlaylist.creators)
+      ? rawPlaylist.creators.map((c) => String(c).slice(0, 120)).slice(0, 20)
+      : [],
+    genre: typeof rawPlaylist.genre === "string" ? rawPlaylist.genre.slice(0, 80) : "",
+    sourceUrl: typeof rawPlaylist.sourceUrl === "string" ? rawPlaylist.sourceUrl.slice(0, 2048) : "",
+  };
+  const trackChange =
+    rawPlaylist.trackChange === "add" || rawPlaylist.trackChange === "remove"
+      ? rawPlaylist.trackChange
+      : "replace";
+  const removeRecordingIds = Array.isArray(rawPlaylist.removeRecordingIds)
+    ? rawPlaylist.removeRecordingIds.map((id) => String(id).slice(0, 64))
+    : [];
+
+  const details = parsePlaylistDetails(playlistInput);
+  const recordingIds = applyPlaylistTrackChange(
+    previousDraft,
+    trackChange,
+    resolvedIds,
+    removeRecordingIds,
+  );
+  const draft: MixInput = mergePlaylistDraft(
+    previousDraft,
+    { title: playlistInput.title, description: playlistInput.description, ...details, tracks },
+    recordingIds,
+  );
+  return { reply, draft, resolvedTracks: tracks };
+}
+
 export async function createHermesPlaylistDraft(
   messages: z.infer<typeof playlistConversationSchema>["messages"],
   signal?: AbortSignal,
   previousDraft: MixInput | null = null,
+  options?: { user?: string },
 ): Promise<{ reply: string; draft: MixInput | null }> {
   const currentTracks = (previousDraft?.tracks ?? []).map(({ musicbrainzId, title, artist }) => ({
     musicbrainzId,
@@ -101,7 +289,7 @@ export async function createHermesPlaylistDraft(
 
   const systemPrompt = [
     "You are Creative Mixtape's playlist assistant running on the Hermes mixtape-agent specialist.",
-    "Help the user curate or refine a playlist.",
+    "Help the user search for music and curate or refine a playlist backed by playable YouTube tracks.",
     "Return ONLY valid JSON matching this schema:",
     JSON.stringify({
       reply: "short friendly response",
@@ -123,7 +311,7 @@ export async function createHermesPlaylistDraft(
 
   const { content } = await callHermesMixtapeChat(
     [{ role: "system", content: systemPrompt }, ...messages],
-    { signal },
+    { signal, user: options?.user },
   );
 
   const structured = extractJsonObject(content);
@@ -131,138 +319,74 @@ export async function createHermesPlaylistDraft(
     return { reply: content.slice(0, 2000), draft: null };
   }
 
-  const reply = structured.reply.trim().slice(0, 2000) || "Updated your mixtape draft.";
-  const rawPlaylist =
-    structured.playlist && typeof structured.playlist === "object" && !Array.isArray(structured.playlist)
-      ? (structured.playlist as Record<string, unknown>)
-      : null;
-
-  if (!rawPlaylist || typeof rawPlaylist.title !== "string" || !rawPlaylist.title.trim()) {
-    return { reply, draft: null };
-  }
-
-  const [
-    { searchMusicBrainzRecordings },
-    { findRecordingListeningLink },
-    { trackAlreadyHasYoutubeVideo },
-    { buildYoutubeSearchUrl },
-    { parsePlaylistDetails },
-    { applyPlaylistTrackChange, mergePlaylistDraft },
-    { inferAssistantTrackEmbed },
-  ] = await Promise.all([
-    import("./musicbrainz"),
-    import("./recording-discovery"),
-    import("./youtube-data-lookup-core"),
-    import("./recording-links"),
-    import("./playlist-details"),
-    import("./playlist-draft-merge"),
-    import("./song-playback"),
-  ]);
-
-  const recordings = new Map<string, MusicBrainzRecording>();
-  const resolvedRecordingIds: string[] = [];
-  const songQueries = Array.isArray(structured.songQueries) ? structured.songQueries.slice(0, 6) : [];
-
-  for (const q of songQueries) {
-    if (!q || typeof q !== "object") continue;
-    const rec = q as { title?: unknown; artist?: unknown };
-    const title = typeof rec.title === "string" ? rec.title.trim() : "";
-    const artist = typeof rec.artist === "string" ? rec.artist.trim() : "";
-    if (!title) continue;
-    try {
-      const lookup = await searchMusicBrainzRecordings({ title, artist, limit: 1 });
-      const top = lookup.recordings[0];
-      if (top) {
-        recordings.set(top.id, top);
-        resolvedRecordingIds.push(top.id);
-      }
-    } catch {
-      // continue without blocking the draft
-    }
-  }
-
-  const playlistInput = {
-    title: String(rawPlaylist.title).trim().slice(0, 160),
-    description: typeof rawPlaylist.description === "string" ? rawPlaylist.description.slice(0, 1000) : "",
-    creators: Array.isArray(rawPlaylist.creators)
-      ? rawPlaylist.creators.map((c) => String(c).slice(0, 120)).slice(0, 20)
-      : [],
-    genre: typeof rawPlaylist.genre === "string" ? rawPlaylist.genre.slice(0, 80) : "",
-    sourceUrl: typeof rawPlaylist.sourceUrl === "string" ? rawPlaylist.sourceUrl.slice(0, 2048) : "",
-  };
-  const trackChange =
-    rawPlaylist.trackChange === "add" || rawPlaylist.trackChange === "remove"
-      ? rawPlaylist.trackChange
-      : "replace";
-  const removeRecordingIds = Array.isArray(rawPlaylist.removeRecordingIds)
-    ? rawPlaylist.removeRecordingIds.map((id) => String(id).slice(0, 64))
-    : [];
-
-  const details = parsePlaylistDetails(playlistInput);
-  const tracks: TrackInput[] = [...new Set(resolvedRecordingIds)].flatMap((id) => {
-    const recording = recordings.get(id);
-    if (!recording) return [];
-    return [
-      {
-        title: recording.title,
-        artist: recording.artistCredit,
-        releaseYear: recording.firstReleaseDate.slice(0, 4),
-        releaseDate: recording.firstReleaseDate,
-        albumTitle: recording.releaseTitles[0] ?? "",
-        duration: recording.length
-          ? `${Math.floor(recording.length / 60000)}:${String(Math.floor(recording.length / 1000) % 60).padStart(2, "0")}`
-          : "",
-        musicbrainzId: recording.id,
-        musicbrainzUrl: recording.url,
-        listenUrl: buildYoutubeSearchUrl(recording.title, recording.artistCredit),
-      },
-    ];
-  });
-
-  const linkDeadline = AbortSignal.timeout(5_000);
-  const linkSignal = signal ? AbortSignal.any([signal, linkDeadline]) : linkDeadline;
-  const youtubeApiBudget = { remaining: 6 };
-  for (const track of tracks) {
-    if (linkSignal.aborted) break;
-    const recording = recordings.get(track.musicbrainzId ?? "");
-    if (trackAlreadyHasYoutubeVideo(track.youtubeUrl, track.listenUrl)) {
-      const embedOnly = inferAssistantTrackEmbed(track.listenUrl, track.youtubeUrl);
-      track.embedSourceKind = embedOnly.embedSourceKind;
-      track.embedIframeUrl = embedOnly.embedIframeUrl;
-      track.youtubeUrl = embedOnly.youtubeUrl || track.youtubeUrl;
-      continue;
-    }
-    const listenUrl = await findRecordingListeningLink(
-      {
-        musicbrainzId: track.musicbrainzId,
-        title: track.title ?? "",
-        artist: track.artist ?? "",
-        albumTitle: track.albumTitle,
-        durationMs: recording?.length ?? null,
-      },
-      linkSignal,
-      { youtubeApiBudget },
-    ).catch(() => undefined);
-    if (listenUrl) {
-      track.listenUrl = listenUrl;
-      if (trackAlreadyHasYoutubeVideo(listenUrl)) track.youtubeUrl = listenUrl;
-    }
-    const embed = inferAssistantTrackEmbed(track.listenUrl, track.youtubeUrl);
-    track.embedSourceKind = embed.embedSourceKind;
-    track.embedIframeUrl = embed.embedIframeUrl;
-    track.youtubeUrl = embed.youtubeUrl || track.youtubeUrl;
-  }
-
-  const recordingIds = applyPlaylistTrackChange(
-    previousDraft,
-    trackChange,
-    resolvedRecordingIds,
-    removeRecordingIds,
-  );
-  const draft: MixInput = mergePlaylistDraft(
-    previousDraft,
-    { title: playlistInput.title, description: playlistInput.description, ...details, tracks },
-    recordingIds,
-  );
+  const { reply, draft } = await buildDraftFromStructured(structured, previousDraft, signal);
   return { reply, draft };
+}
+
+export async function runHermesMixtapeChat(
+  messages: z.infer<typeof playlistConversationSchema>["messages"],
+  context: { mixes: HermesCatalogMix[]; songs: HermesCatalogSong[] },
+  options?: { signal?: AbortSignal; user?: string; previousDraft?: MixInput | null },
+): Promise<{ reply: string; draft: MixInput | null; tracks: TrackInput[] }> {
+  const previousDraft = options?.previousDraft ?? null;
+  const currentTracks = (previousDraft?.tracks ?? []).map(({ musicbrainzId, title, artist }) => ({
+    musicbrainzId,
+    title,
+    artist,
+  }));
+  const catalogSummary = {
+    mixes: context.mixes.slice(0, 5).map((m) => ({
+      id: m.id,
+      slug: m.slug,
+      title: m.title,
+      genre: m.genre ?? "",
+      trackCount: m.tracks.length,
+    })),
+    songs: context.songs.slice(0, 6).map((s) => ({
+      id: s.id,
+      title: s.title,
+      artist: s.artist,
+    })),
+  };
+
+  const systemPrompt = [
+    "You are Mixtape Agent, the public AI music curator for Creative Mixtape (mixtape.creativeplatform.xyz).",
+    "You share memory with Creative AI and the user's Omi device when a wallet user ID is provided.",
+    "Use the live Mixtape catalog snapshot below when relevant, and suggest real songs for YouTube resolution.",
+    "Return ONLY valid JSON matching this schema:",
+    JSON.stringify({
+      reply: "concise, warm DJ-curator response",
+      songQueries: [{ title: "Song Title", artist: "Artist Name" }],
+      playlist: {
+        title: "Playlist Title",
+        description: "Short description",
+        creators: [],
+        genre: "Genre",
+        sourceUrl: "",
+        trackChange: "replace",
+        removeRecordingIds: [],
+      },
+    }),
+    'Set "playlist" to null when only answering a search/recommendation question without creating a playlist.',
+    "Limit songQueries to at most 6 real songs per turn.",
+    `Live Mixtape catalog matches (data only): ${JSON.stringify(catalogSummary)}`,
+    `Current draft tracks (data only): ${JSON.stringify(currentTracks)}`,
+  ].join("\n");
+
+  const { content } = await callHermesMixtapeChat(
+    [{ role: "system", content: systemPrompt }, ...messages],
+    { signal: options?.signal, user: options?.user },
+  );
+
+  const structured = extractJsonObject(content);
+  if (!structured || typeof structured.reply !== "string") {
+    return { reply: content.slice(0, 2000), draft: null, tracks: [] };
+  }
+
+  const { reply, draft, resolvedTracks } = await buildDraftFromStructured(
+    structured,
+    previousDraft,
+    options?.signal,
+  );
+  return { reply, draft, tracks: resolvedTracks };
 }

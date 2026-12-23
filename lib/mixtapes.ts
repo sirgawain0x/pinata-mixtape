@@ -139,6 +139,7 @@ export type MixListFilter = {
   viewerCreatorId?: number | null;
   ownerCreatorId?: number | null;
   limit?: number;
+  excludeEmpty?: boolean;
 };
 
 export type MixMomentInput = {
@@ -707,6 +708,9 @@ function mixVisibilityClause(filter: MixListFilter = {}): { sql: string; params:
   } else if (filter.viewerCreatorId) {
     parts.push("(mixes.is_public = 1 OR mixes.creator_id = @viewerCreatorId)");
     params.viewerCreatorId = filter.viewerCreatorId;
+  }
+  if (filter.excludeEmpty) {
+    parts.push("EXISTS (SELECT 1 FROM mix_songs WHERE mix_songs.mix_id = mixes.id)");
   }
   const sql = parts.length > 0 ? parts.join(" AND ") : "1=1";
   return { sql, params };

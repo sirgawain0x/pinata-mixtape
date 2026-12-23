@@ -39,7 +39,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
   await seedMixMoments();
   if (params?.view !== "broadcast" && params?.view !== "studio" && !params?.song) {
     const [mixes, stations, profile] = await Promise.all([
-      listMixes("", { publicOnly: !creator, viewerCreatorId: creator?.id ?? null }),
+      listMixes("", { publicOnly: !creator, viewerCreatorId: creator?.id ?? null, excludeEmpty: !creator }),
       listStations({ publicOnly: true }),
       params?.page === "profile" && Number.isSafeInteger(Number(params.creator)) && Number(params.creator) > 0
         ? getCreator(Number(params.creator)) : null

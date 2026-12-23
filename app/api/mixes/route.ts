@@ -34,6 +34,15 @@ export async function POST(request: Request) {
       return Response.json({ error: "Title is required." }, { status: 400 });
     }
 
+    const isPublic = body?.isPublic !== false;
+    const tracks = Array.isArray(body?.tracks) ? body.tracks : [];
+    if (isPublic && tracks.length === 0) {
+      return Response.json(
+        { error: "Add at least one song before publishing a public playlist, or uncheck Public tape to save a private draft." },
+        { status: 400 }
+      );
+    }
+
     const mix = await createMix({
       ...body,
       title,

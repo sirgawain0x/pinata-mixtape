@@ -1,3 +1,4 @@
+import { getCurrentCreator } from "../../../../lib/auth";
 import { findRecordingListeningLink } from "../../../../lib/recording-discovery";
 import { searchMusicBrainzRecordings } from "../../../../lib/musicbrainz";
 import { clientLimiterKey, rateLimitHit } from "../../../../lib/rate-limit";
@@ -14,12 +15,17 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const recordingId = url.searchParams.get("recordingId");
   if (recordingId || url.searchParams.get("findLink") === "1") {
-    const listenUrl = await findRecordingListeningLink({
-      musicbrainzId: recordingId ?? undefined,
-      title: (url.searchParams.get("title") ?? "").slice(0, 160),
-      artist: (url.searchParams.get("artist") ?? "").slice(0, 120),
-      albumTitle: (url.searchParams.get("album") ?? "").slice(0, 160)
-    }, request.signal).catch(() => undefined);
+    const creator = await getCurrentCreator();
+    const listenUrl = await findRecordingListeningLink(
+      {
+        musicbrainzId: recordingId ?? undefined,
+        title: (url.searchParams.get("title") ?? "").slice(0, 160),
+        artist: (url.searchParams.get("artist") ?? "").slice(0, 120),
+        albumTitle: (url.searchParams.get("album") ?? "").slice(0, 160)
+      },
+      request.signal,
+      creator ? { youtubeApiBudget: { remaining: 1 } } : undefined
+    ).catch(() => undefined);
     return Response.json({ listenUrl: listenUrl ?? null });
   }
   const title = url.searchParams.get("title") ?? "";

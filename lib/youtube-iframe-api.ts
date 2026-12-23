@@ -1,9 +1,13 @@
 type YoutubeReadyHandler = () => void;
 type YoutubePlayerEvents = {
   onReady: (event: { target: unknown }) => void;
-  onError: () => void;
+  onError: (event?: { data?: number }) => void;
   onStateChange: (event: { data: number }) => void;
   onAutoplayBlocked?: () => void;
+};
+
+export type MountYoutubePlayerOptions = {
+  autoplay?: boolean;
 };
 
 declare global {
@@ -72,17 +76,20 @@ export function mountYoutubePlayer(
   videoId: string,
   title: string,
   events: YoutubePlayerEvents,
-  onConnectionTimeout: () => void
+  onConnectionTimeout: () => void,
+  options?: MountYoutubePlayerOptions
 ): () => void {
   // Keep YouTube's own controls usable while the JavaScript API connects.
   const iframe = document.createElement("iframe");
   const url = new URL(`https://www.youtube.com/embed/${encodeURIComponent(videoId)}`);
-  url.search = new URLSearchParams({
+  const params: Record<string, string> = {
     enablejsapi: "1",
     origin: window.location.origin,
     playsinline: "1",
     rel: "0"
-  }).toString();
+  };
+  if (options?.autoplay) params.autoplay = "1";
+  url.search = new URLSearchParams(params).toString();
   iframe.src = url.toString();
   iframe.title = title;
   iframe.referrerPolicy = "strict-origin-when-cross-origin";
@@ -101,9 +108,9 @@ export function mountYoutubePlayer(
           window.clearTimeout(timeout);
           events.onReady(event);
         },
-        onError: () => {
+        onError: (event?: { data?: number }) => {
           window.clearTimeout(timeout);
-          events.onError();
+          events.onError(event);
         }
       }
     }) as typeof player;

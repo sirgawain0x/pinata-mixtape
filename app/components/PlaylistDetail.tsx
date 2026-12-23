@@ -11,11 +11,12 @@ import CassettePlayer from "./CassettePlayer";
 import LivepeerSongBridge from "./LivepeerSongBridge";
 import { PlaylistArt } from "./MixtapeIcons";
 
-export default function PlaylistDetail({ mix, trackIndex, canEdit, signedIn, onEdit }: {
+export default function PlaylistDetail({ mix, trackIndex, canEdit, signedIn, embedded = false, onEdit }: {
   mix: Mix;
   trackIndex: number;
   canEdit: boolean;
   signedIn: boolean;
+  embedded?: boolean;
   onEdit?: () => void;
 }) {
   const playback = useMixPlayback({
@@ -60,9 +61,18 @@ export default function PlaylistDetail({ mix, trackIndex, canEdit, signedIn, onE
     } catch { setShareStatus("Copy this page’s address to share your playlist."); }
   }
 
-  return <section className="mt-album">
-    <div className="mt-section-heading"><Link href="/">← All playlists</Link>
-      {signedIn ? <Link href={`/?mix=${mix.id}&view=studio`}>Open studio ↗</Link> : null}</div>
+  const openUrl = mix.slug && mix.isPublic ? `/app/m/${mix.slug}` : `/app/?mix=${mix.id}`;
+
+  return <section className={embedded ? "mt-album mt-album-embedded" : "mt-album"}>
+    {embedded ? (
+      <div className="mt-section-heading mt-embed-topbar">
+        <span className="mt-kicker">CREATIVE MIXTAPE</span>
+        <a href={openUrl} target="_blank" rel="noopener noreferrer">Open on Mixtape ↗</a>
+      </div>
+    ) : (
+      <div className="mt-section-heading"><Link href="/">← All playlists</Link>
+        {signedIn ? <Link href={`/?mix=${mix.id}&view=studio`}>Open studio ↗</Link> : null}</div>
+    )}
     <div className="mt-album-layout">
       <div className="mt-album-deck" ref={playerRef}>
         {playback.currentSourceKind ? (

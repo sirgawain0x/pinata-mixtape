@@ -7,6 +7,7 @@ import { buildYoutubeSearchUrl, isYoutubeSearchUrl } from "../../lib/recording-l
 import { legacyStreamingEditorNote } from "../../lib/track-playback-policy";
 import type { Mix, Track } from "../mixtape-app";
 import MusicBrainzLookup, { type MbRecording } from "./MusicBrainzLookup";
+import YoutubeSongSearch, { type YoutubeSongMatch } from "./YoutubeSongSearch";
 import TrackPreview from "./TrackPreview";
 import DesignDialog from "./DesignDialog";
 
@@ -108,8 +109,40 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
   const [draft, setDraft] = useState<DraftTrack>(emptyDraft());
   const draggedTrack = useRef<number | null>(null);
   const [previewTrackIndex, setPreviewTrackIndex] = useState<number | null>(null);
+  const [finderTab, setFinderTab] = useState<"youtube" | "musicbrainz">("youtube");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  function addYoutubeMatch(match: YoutubeSongMatch) {
+    const nextTrack: DraftTrack = {
+      ...emptyDraft(),
+      title: match.title || match.rawTitle || "Untitled track",
+      artist: match.artist || match.channelTitle || "YouTube",
+      duration: match.duration ?? "",
+      youtubeUrl: match.watchUrl,
+      listenUrl: match.watchUrl,
+      embedSourceKind: "youtube",
+      embedIframeUrl: match.embedUrl,
+      musicbrainzId: `yt:${match.videoId}`,
+    };
+    setTracks((current) => [...current, nextTrack]);
+    setError("");
+  }
+
+  function applyYoutubeMatch(match: YoutubeSongMatch) {
+    setDraft((current) => ({
+      ...current,
+      title: match.title || current.title,
+      artist: match.artist || current.artist,
+      duration: match.duration || current.duration,
+      youtubeUrl: match.watchUrl,
+      listenUrl: match.watchUrl,
+      embedSourceKind: "youtube",
+      embedIframeUrl: match.embedUrl,
+      musicbrainzId: current.musicbrainzId || `yt:${match.videoId}`,
+    }));
+    setError("");
+  }
 
   function applyMb(recording: MbRecording) {
     setDraft((current) => ({
@@ -216,6 +249,10 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
       return;
     }
     const tracksToSave = pendingTrack ? [...tracks, withListeningLink(draft)] : tracks;
+    if (isPublic && tracksToSave.length === 0) {
+      setError("Add at least one song before publishing a public playlist (or uncheck Public tape to save a draft).");
+      return;
+    }
     saving.current = true;
     setBusy(true);
     setError("");
@@ -374,7 +411,31 @@ export default function MixtapeEditor({ mix, onClose, onSaved, initialDraft, can
           </ol>
 
           <div className="editor-add-track">
-            <MusicBrainzLookup onSelect={applyMb} />
+            <div className="mt-finder-tabs" role="tablist" aria-label="Track finder">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={finderTab === "youtube"}
+                className={finderTab === "youtube" ? "mt-tab-active" : ""}
+                onClick={() => setFinderTab("youtube")}
+              >
+                YouTube Search
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={finderTab === "musicbrainz"}
+                className={finderTab === "musicbrainz" ? "mt-tab-active" : ""}
+                onClick={() => setFinderTab("musicbrainz")}
+              >
+                MusicBrainz Metadata
+              </button>
+            </div>
+            {finderTab === "youtube" ? (
+              <YoutubeSongSearch onAdd={addYoutubeMatch} onSelectForEdit={applyYoutubeMatch} />
+            ) : (
+              <MusicBrainzLookup onSelect={applyMb} />
+            )}
 
             <section className="editor-links-section">
               <p className="eyebrow">Playback links</p>

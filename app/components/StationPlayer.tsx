@@ -1,133 +1,178 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { youtubeEmbedUrl, youtubeVideoId } from "../../lib/youtube";
+import {
+  getSegmentYoutubeVideoId,
+  isStationSegmentPlayable,
+  nextStationIndex,
+  shouldContinueAfterError,
+  type StationSegment,
+} from "../../lib/station-playback";
+import { mountYoutubePlayer } from "../../lib/youtube-iframe-api";
 
-type Segment = {
-  id: number;
-  position: number;
-  kind: "music" | "voice" | "upload" | "text" | "podcast";
-  title: string;
-  body: string;
-  audioCid: string;
-  audioUrl: string;
-  durationSeconds: number | null;
-  song?: {
-    title: string;
-    artist: string;
-    youtubeUrl: string;
-    embedSourceKind?: string;
-    embedIframeUrl?: string;
-  } | null;
+type StationYtPlayer = {
+  loadVideoById?: (videoId: string) => void;
+  cueVideoById?: (videoId: string) => void;
+  playVideo?: () => void;
+  pauseVideo?: () => void;
+  seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
+  getVideoData?: () => { video_id?: string };
+  getPlayerState?: () => number;
+  destroy?: () => void;
 };
 
 type Props = {
   stationName: string;
-  segments: Segment[];
-  /** From the incoming request so YouTube embed `src` matches SSR and client (avoids hydration mismatch). */
+  segments: StationSegment[];
+  /** Accepted for caller compatibility; live origin is read from window.location.origin on mount. */
   embedOrigin?: string;
-  /** Begin playback when the queue loads (may still need a tap if the browser blocks autoplay). */
+  /** Attempt autoplay on mount (browsers may still require one initial tap before unmuted audio). */
   autoStart?: boolean;
 };
 
-const TEXT_CARD_DURATION_MS = 12000;
+const TEXT_CARD_DURATION_MS = 12_000;
 const IFRAME_EMBED_FALLBACK_MS = 180_000;
-const YOUTUBE_AUTOPLAY_VERIFY_MS = 3500;
-/** postMessage target for YouTube embed commands (avoid `"*"` — reduces internal API races). */
-const YOUTUBE_EMBED_ORIGIN = "https://www.youtube.com";
-
-/** Hostnames allowed for iframe playerApi postMessage origins (blocks e.g. attacker-youtube.com). */
-const TRUSTED_YOUTUBE_MESSAGE_HOSTS = new Set([
-  "www.youtube.com",
-  "youtube.com",
-  "www.youtube-nocookie.com",
-  "youtube-nocookie.com",
-  "m.youtube.com"
-]);
-
-function isTrustedYoutubeMessageOrigin(origin: string): boolean {
-  try {
-    const { hostname } = new URL(origin);
-    return TRUSTED_YOUTUBE_MESSAGE_HOSTS.has(hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
+const YOUTUBE_AUTOPLAY_VERIFY_MS = 4_000;
+const ERROR_SKIP_DELAY_MS = 400;
 
 export default function StationPlayer({
   stationName,
   segments,
-  embedOrigin = "",
-  autoStart = true
+  autoStart = true,
 }: Props) {
+  const queue = useMemo(() => segments.filter(isStationSegmentPlayable), [segments]);
+  const firstYoutubeSegment = useMemo(
+    () => queue.find((segment) => Boolean(getSegmentYoutubeVideoId(segment))) ?? null,
+    [queue]
+  );
+  const initialYoutubeVideoId = getSegmentYoutubeVideoId(firstYoutubeSegment);
+  const hasYoutube = Boolean(initialYoutubeVideoId);
+
   const [index, setIndex] = useState(0);
   const [started, setStarted] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [stationNotice, setStationNotice] = useState("");
   const [playbackNonce, setPlaybackNonce] = useState(0);
+
   const audioRef = useRef<HTMLAudioElement>(null);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const ytHostRef = useRef<HTMLDivElement>(null);
+  const ytPlayerRef = useRef<StationYtPlayer | null>(null);
+  const pendingYoutubeRef = useRef<{ videoId: string; autoplay: boolean } | null>(null);
+  const loadedVideoIdRef = useRef<string>("");
   const textTimerRef = useRef<number | null>(null);
+  const errorSkipTimerRef = useRef<number | null>(null);
   const youtubeVerifyRef = useRef<number | null>(null);
-  const youtubePlayingRef = useRef(false);
-  const currentRef = useRef<(typeof segments)[number] | null>(null);
   const audioSourceKeyRef = useRef("");
   const lastAudioSegmentIdRef = useRef<number | null>(null);
 
-  const queue = useMemo(() => segments.filter((segment) => segmentIsPlayable(segment)), [segments]);
-  const current = queue[index] ?? null;
+  // Live refs so persistent YT.Player callbacks always observe fresh state.
+  const queueRef = useRef(queue);
+  const indexRef = useRef(index);
+  const startedRef = useRef(started);
+  const consecutiveErrorsRef = useRef(0);
+  const currentRef = useRef<StationSegment | null>(null);
+
+  const safeIndex = queue.length === 0 ? 0 : index % queue.length;
+  const current = queue[safeIndex] ?? null;
+
+  queueRef.current = queue;
+  indexRef.current = safeIndex;
+  startedRef.current = started;
   currentRef.current = current;
 
-  const advance = useCallback(() => {
-    setIndex((prev) => (queue.length === 0 ? 0 : (prev + 1) % queue.length));
-  }, [queue.length]);
-
-  function pauseYoutube() {
-    iframeRef.current?.contentWindow?.postMessage(
-      JSON.stringify({ event: "command", func: "pauseVideo", args: [] }),
-      YOUTUBE_EMBED_ORIGIN
-    );
-  }
-
-  function playYoutube() {
-    iframeRef.current?.contentWindow?.postMessage(
-      JSON.stringify({ event: "command", func: "playVideo", args: [] }),
-      YOUTUBE_EMBED_ORIGIN
-    );
-  }
-
-  function clearYoutubeVerifyTimer() {
-    if (youtubeVerifyRef.current) {
+  const clearYoutubeVerifyTimer = useCallback(() => {
+    if (youtubeVerifyRef.current !== null) {
       window.clearTimeout(youtubeVerifyRef.current);
       youtubeVerifyRef.current = null;
     }
-  }
+  }, []);
 
-  function scheduleYoutubeAutoplayVerify(segmentId: number) {
-    clearYoutubeVerifyTimer();
-    youtubePlayingRef.current = false;
-    youtubeVerifyRef.current = window.setTimeout(() => {
-      youtubeVerifyRef.current = null;
-      if (youtubePlayingRef.current) return;
-      if (currentRef.current?.id !== segmentId) return;
-      setAutoplayBlocked(true);
-    }, YOUTUBE_AUTOPLAY_VERIFY_MS);
-  }
-
-  function playYoutubeWithRetry(segmentId: number) {
-    scheduleYoutubeAutoplayVerify(segmentId);
-    const delays = [400, 1200, 2400];
-    for (const delay of delays) {
-      window.setTimeout(playYoutube, delay);
+  const clearErrorSkipTimer = useCallback(() => {
+    if (errorSkipTimerRef.current !== null) {
+      window.clearTimeout(errorSkipTimerRef.current);
+      errorSkipTimerRef.current = null;
     }
-  }
+  }, []);
 
-  const requestPlayback = useCallback(() => {
-    setPlaybackNonce((current) => current + 1);
+  const clearTextTimer = useCallback(() => {
+    if (textTimerRef.current !== null) {
+      window.clearTimeout(textTimerRef.current);
+      textTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleYoutubeAutoplayVerify = useCallback(
+    (segmentId: number) => {
+      clearYoutubeVerifyTimer();
+      youtubeVerifyRef.current = window.setTimeout(() => {
+        youtubeVerifyRef.current = null;
+        if (!startedRef.current) return;
+        if (currentRef.current?.id !== segmentId) return;
+        const playerState = ytPlayerRef.current?.getPlayerState?.();
+        // YT.PlayerState: PLAYING = 1, BUFFERING = 3
+        if (playerState === 1 || playerState === 3) return;
+        setAutoplayBlocked(true);
+        setIsPlaying(false);
+        setStationNotice("Tap Start or Play once to enable continuous 24/7 radio playback.");
+      }, YOUTUBE_AUTOPLAY_VERIFY_MS);
+    },
+    [clearYoutubeVerifyTimer]
+  );
+
+  const advance = useCallback(() => {
+    clearErrorSkipTimer();
+    clearTextTimer();
+    clearYoutubeVerifyTimer();
+    const len = queueRef.current.length;
+    if (len === 0) return;
+    if (len === 1) {
+      const only = queueRef.current[0];
+      const videoId = getSegmentYoutubeVideoId(only);
+      if (videoId && ytPlayerRef.current) {
+        ytPlayerRef.current.seekTo?.(0, true);
+        ytPlayerRef.current.playVideo?.();
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = 0;
+        void audioRef.current.play().catch(() => setAutoplayBlocked(true));
+      }
+      return;
+    }
+    setIndex((prev) => nextStationIndex(prev, len));
+    setPlaybackNonce((n) => n + 1);
+  }, [clearErrorSkipTimer, clearTextTimer, clearYoutubeVerifyTimer]);
+
+  const handleTrackError = useCallback(
+    (label: string) => {
+      clearYoutubeVerifyTimer();
+      clearErrorSkipTimer();
+      consecutiveErrorsRef.current += 1;
+      const len = queueRef.current.length;
+      if (shouldContinueAfterError(consecutiveErrorsRef.current, len)) {
+        setStationNotice(`Skipped unavailable track: ${label}`);
+        errorSkipTimerRef.current = window.setTimeout(() => {
+          errorSkipTimerRef.current = null;
+          advance();
+        }, ERROR_SKIP_DELAY_MS);
+      } else {
+        setIsPlaying(false);
+        setStationNotice("No playable tracks are currently available on this station.");
+      }
+    },
+    [advance, clearErrorSkipTimer, clearYoutubeVerifyTimer]
+  );
+
+  const pauseAudio = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.pause();
   }, []);
 
   const beginPlayback = useCallback(() => {
-    setAutoplayBlocked(false);
+    startedRef.current = true;
     setStarted(true);
+    setAutoplayBlocked(false);
+    setStationNotice("");
     const audio = audioRef.current;
     if (audio) {
       audio.muted = false;
@@ -135,58 +180,223 @@ export default function StationPlayer({
     }
   }, []);
 
-  function selectSegment(segmentIndex: number) {
-    beginPlayback();
-    setIndex(segmentIndex);
-    requestPlayback();
-  }
-
-  useEffect(() => {
-    if (!autoStart || queue.length === 0) return;
-    beginPlayback();
-    requestPlayback();
-  }, [autoStart, beginPlayback, queue.length, requestPlayback]);
-
-  useEffect(() => {
-    function onMessage(event: MessageEvent) {
-      if (typeof event.data !== "string") return;
-      if (iframeRef.current?.contentWindow && event.source !== iframeRef.current.contentWindow) return;
-      const origin = typeof event.origin === "string" ? event.origin : "";
-      if (!isTrustedYoutubeMessageOrigin(origin)) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data?.event === "onStateChange") {
-          if (data.info === 1) {
-            youtubePlayingRef.current = true;
-            clearYoutubeVerifyTimer();
-            setAutoplayBlocked(false);
-          }
-          if (data.info === 0) advance();
-        }
-      } catch {
-        // ignore non-JSON postMessage
-      }
-    }
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [advance]);
-
-  useEffect(() => {
-    if (textTimerRef.current) {
-      window.clearTimeout(textTimerRef.current);
-      textTimerRef.current = null;
-    }
+  const pauseStation = useCallback(() => {
     clearYoutubeVerifyTimer();
-    if (!started || !current) return;
+    clearTextTimer();
+    clearErrorSkipTimer();
+    startedRef.current = false;
+    setStarted(false);
+    setIsPlaying(false);
+    ytPlayerRef.current?.pauseVideo?.();
+    pauseAudio();
+  }, [clearErrorSkipTimer, clearTextTimer, clearYoutubeVerifyTimer, pauseAudio]);
 
-    if (current.kind === "music" && current.song?.youtubeUrl && youtubeVideoId(current.song.youtubeUrl)) {
+  const startOrResume = useCallback(() => {
+    beginPlayback();
+    consecutiveErrorsRef.current = 0;
+    const active = currentRef.current;
+    const videoId = getSegmentYoutubeVideoId(active);
+    if (videoId && active) {
+      const player = ytPlayerRef.current;
+      if (player) {
+        if (loadedVideoIdRef.current !== videoId) {
+          loadedVideoIdRef.current = videoId;
+          player.loadVideoById?.(videoId);
+        } else {
+          player.playVideo?.();
+        }
+        scheduleYoutubeAutoplayVerify(active.id);
+      } else {
+        pendingYoutubeRef.current = { videoId, autoplay: true };
+      }
+      return;
+    }
+    setPlaybackNonce((n) => n + 1);
+  }, [beginPlayback, scheduleYoutubeAutoplayVerify]);
+
+  const skipNext = useCallback(() => {
+    beginPlayback();
+    consecutiveErrorsRef.current = 0;
+    advance();
+  }, [advance, beginPlayback]);
+
+  const selectSegment = useCallback(
+    (segmentIndex: number) => {
+      clearErrorSkipTimer();
+      clearTextTimer();
+      clearYoutubeVerifyTimer();
+      consecutiveErrorsRef.current = 0;
+      beginPlayback();
+      setIndex(segmentIndex);
+      setPlaybackNonce((n) => n + 1);
+    },
+    [beginPlayback, clearErrorSkipTimer, clearTextTimer, clearYoutubeVerifyTimer]
+  );
+
+  // Mount ONE persistent YT.Player iframe for the lifetime of the station so
+  // browser autoplay permission stays granted across back-to-back tracks.
+  useEffect(() => {
+    if (!hasYoutube || !initialYoutubeVideoId) return;
+    const shell = ytHostRef.current;
+    if (!shell) return;
+
+    let cancelled = false;
+    loadedVideoIdRef.current = initialYoutubeVideoId;
+
+    const unmount = mountYoutubePlayer(
+      shell,
+      initialYoutubeVideoId,
+      `${stationName} radio player`,
+      {
+        onReady: ({ target }) => {
+          if (cancelled) return;
+          const player = target as StationYtPlayer;
+          ytPlayerRef.current = player;
+
+          const pending = pendingYoutubeRef.current;
+          pendingYoutubeRef.current = null;
+          if (pending) {
+            if (loadedVideoIdRef.current !== pending.videoId) {
+              loadedVideoIdRef.current = pending.videoId;
+              if (pending.autoplay) player.loadVideoById?.(pending.videoId);
+              else player.cueVideoById?.(pending.videoId);
+            } else if (pending.autoplay) {
+              player.playVideo?.();
+            }
+            if (pending.autoplay && currentRef.current) {
+              scheduleYoutubeAutoplayVerify(currentRef.current.id);
+            }
+            return;
+          }
+
+          if (startedRef.current && currentRef.current) {
+            const activeVideoId = getSegmentYoutubeVideoId(currentRef.current);
+            if (activeVideoId) {
+              if (loadedVideoIdRef.current !== activeVideoId) {
+                loadedVideoIdRef.current = activeVideoId;
+                player.loadVideoById?.(activeVideoId);
+              } else {
+                player.playVideo?.();
+              }
+              scheduleYoutubeAutoplayVerify(currentRef.current.id);
+            }
+          }
+        },
+        onStateChange: ({ data }) => {
+          if (cancelled) return;
+          // YT.PlayerState: ENDED=0, PLAYING=1, PAUSED=2, BUFFERING=3
+          if (data === 1) {
+            clearYoutubeVerifyTimer();
+            consecutiveErrorsRef.current = 0;
+            startedRef.current = true;
+            setStarted(true);
+            setIsPlaying(true);
+            setAutoplayBlocked(false);
+            setStationNotice("");
+          } else if (data === 3) {
+            clearYoutubeVerifyTimer();
+          } else if (data === 2) {
+            setIsPlaying(false);
+          } else if (data === 0) {
+            setIsPlaying(false);
+            if (!startedRef.current) return;
+            if (queueRef.current.length === 1) {
+              ytPlayerRef.current?.seekTo?.(0, true);
+              ytPlayerRef.current?.playVideo?.();
+            } else {
+              advance();
+            }
+          }
+        },
+        onError: () => {
+          if (cancelled) return;
+          const label = currentRef.current?.title || segmentLabel(currentRef.current) || "YouTube track";
+          handleTrackError(label);
+        },
+        onAutoplayBlocked: () => {
+          if (cancelled) return;
+          clearYoutubeVerifyTimer();
+          setAutoplayBlocked(true);
+          setIsPlaying(false);
+          setStationNotice("Tap Start or Play once to enable continuous 24/7 radio playback.");
+        },
+      },
+      () => {
+        if (cancelled) return;
+        setAutoplayBlocked(true);
+        setStationNotice("YouTube controls took longer than expected. Tap Play in the player or press Next.");
+      },
+      { autoplay: autoStart }
+    );
+
+    return () => {
+      cancelled = true;
+      ytPlayerRef.current = null;
+      pendingYoutubeRef.current = null;
+      loadedVideoIdRef.current = "";
+      clearYoutubeVerifyTimer();
+      unmount();
+    };
+  }, [
+    advance,
+    autoStart,
+    clearYoutubeVerifyTimer,
+    handleTrackError,
+    hasYoutube,
+    initialYoutubeVideoId,
+    scheduleYoutubeAutoplayVerify,
+    stationName,
+  ]);
+
+  // Honor autoStart once on mount.
+  const autoStartAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!autoStart || autoStartAppliedRef.current || queue.length === 0) return;
+    autoStartAppliedRef.current = true;
+    startedRef.current = true;
+    setStarted(true);
+    setPlaybackNonce((n) => n + 1);
+  }, [autoStart, queue.length]);
+
+  // Coordinate active segment playback across persistent YouTube player, audio, iframe, and text cards.
+  useEffect(() => {
+    clearTextTimer();
+    clearYoutubeVerifyTimer();
+    if (!current) return;
+
+    const videoId = getSegmentYoutubeVideoId(current);
+    if (videoId) {
       pauseAudio();
-      playYoutubeWithRetry(current.id);
+      const player = ytPlayerRef.current;
+      if (player) {
+        if (startedRef.current) {
+          if (loadedVideoIdRef.current !== videoId) {
+            loadedVideoIdRef.current = videoId;
+            player.loadVideoById?.(videoId);
+          } else {
+            player.playVideo?.();
+          }
+          scheduleYoutubeAutoplayVerify(current.id);
+        } else if (loadedVideoIdRef.current !== videoId) {
+          loadedVideoIdRef.current = videoId;
+          player.cueVideoById?.(videoId);
+        }
+      } else {
+        pendingYoutubeRef.current = { videoId, autoplay: startedRef.current };
+      }
       return;
     }
 
-    if (current.kind === "music" && current.song?.embedIframeUrl && current.song.embedSourceKind === "iframe_allowed") {
-      pauseYoutube();
+    // Non-YouTube segment: pause persistent YouTube player without unmounting it.
+    ytPlayerRef.current?.pauseVideo?.();
+
+    if (!startedRef.current) return;
+
+    if (
+      current.kind === "music" &&
+      current.song?.embedIframeUrl &&
+      current.song.embedSourceKind === "iframe_allowed"
+    ) {
       pauseAudio();
       const durationMs = current.durationSeconds
         ? current.durationSeconds * 1000
@@ -195,13 +405,12 @@ export default function StationPlayer({
       return;
     }
 
-    if (audioPlayableUrl(current)) {
-      pauseYoutube();
+    const url = audioPlayableUrl(current);
+    if (url) {
       const audio = audioRef.current;
       if (!audio) return;
       audio.muted = false;
       audio.volume = 1;
-      const url = audioPlayableUrl(current);
       const sourceKey = `${current.id}:${url}`;
       if (audioSourceKeyRef.current !== sourceKey) {
         audioSourceKeyRef.current = sourceKey;
@@ -212,7 +421,19 @@ export default function StationPlayer({
       }
       lastAudioSegmentIdRef.current = current.id;
       const tryPlay = () => {
-        void audio.play().then(() => setAutoplayBlocked(false)).catch(() => setAutoplayBlocked(true));
+        void audio
+          .play()
+          .then(() => {
+            consecutiveErrorsRef.current = 0;
+            setIsPlaying(true);
+            setAutoplayBlocked(false);
+            setStationNotice("");
+          })
+          .catch(() => {
+            setIsPlaying(false);
+            setAutoplayBlocked(true);
+            setStationNotice("Tap Start once to enable continuous 24/7 radio playback.");
+          });
       };
       if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) tryPlay();
       else {
@@ -223,28 +444,27 @@ export default function StationPlayer({
     }
 
     if (current.kind === "text") {
-      pauseYoutube();
       pauseAudio();
       textTimerRef.current = window.setTimeout(advance, TEXT_CARD_DURATION_MS);
     }
-  }, [advance, current, playbackNonce, started]);
+  }, [
+    advance,
+    clearTextTimer,
+    clearYoutubeVerifyTimer,
+    current,
+    pauseAudio,
+    playbackNonce,
+    scheduleYoutubeAutoplayVerify,
+  ]);
 
+  // Cleanup timers on unmount.
   useEffect(() => {
     return () => {
       clearYoutubeVerifyTimer();
+      clearErrorSkipTimer();
+      clearTextTimer();
     };
-  }, []);
-
-  function pauseAudio() {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.pause();
-  }
-
-  function start() {
-    beginPlayback();
-    requestPlayback();
-  }
+  }, [clearErrorSkipTimer, clearTextTimer, clearYoutubeVerifyTimer]);
 
   if (queue.length === 0) {
     return (
@@ -254,27 +474,36 @@ export default function StationPlayer({
     );
   }
 
-  const isYoutube =
-    current?.kind === "music" && Boolean(current.song?.youtubeUrl && youtubeVideoId(current.song.youtubeUrl));
+  const isYoutube = Boolean(getSegmentYoutubeVideoId(current));
   const isMusicIframe =
     current?.kind === "music" &&
     current.song?.embedSourceKind === "iframe_allowed" &&
     Boolean(current.song.embedIframeUrl);
-  const embedSrc =
-    isYoutube && current?.song
-      ? youtubeEmbedUrl(current.song.youtubeUrl, {
-          jsApi: true,
-          origin: embedOrigin || undefined,
-          autoplay: started
-        })
-      : "";
 
   return (
     <div className="station-player">
-      {!started || autoplayBlocked ? (
-        <button className="start-station" onClick={start} type="button">
-          ▶ {autoplayBlocked ? `Resume ${stationName}` : `Start ${stationName}`}
+      <div className="station-controls">
+        {isPlaying && !autoplayBlocked ? (
+          <button className="start-station" onClick={pauseStation} type="button">
+            ⏸ Pause {stationName}
+          </button>
+        ) : (
+          <button className="start-station" onClick={startOrResume} type="button">
+            ▶ {autoplayBlocked || started ? `Resume ${stationName}` : `Start ${stationName}`}
+          </button>
+        )}
+        <button className="secondary-button" onClick={skipNext} type="button" disabled={queue.length <= 1}>
+          Next ⏭
         </button>
+        <span className="station-live-meta">
+          24/7 Continuous Radio · Track {safeIndex + 1} of {queue.length}
+        </span>
+      </div>
+
+      {stationNotice ? (
+        <p className="station-status" role="status">
+          {stationNotice}
+        </p>
       ) : null}
 
       <div className="now-playing">
@@ -285,17 +514,11 @@ export default function StationPlayer({
       </div>
 
       <div className="player-stage">
-        {isYoutube ? (
-          <iframe
-            key={`yt-${current?.id}`}
-            ref={iframeRef}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-            onLoad={() => current && playYoutubeWithRetry(current.id)}
-            referrerPolicy="strict-origin-when-cross-origin"
-            src={embedSrc}
-            title="station video"
-            // Extensions (e.g. “mega-iframe”) inject attributes on iframes and trigger hydration warnings.
+        {hasYoutube ? (
+          <div
+            ref={ytHostRef}
+            className="station-yt-host"
+            style={{ display: isYoutube ? "block" : "none" }}
             suppressHydrationWarning
           />
         ) : null}
@@ -314,14 +537,25 @@ export default function StationPlayer({
         <audio
           ref={audioRef}
           controls={!isYoutube && !isMusicIframe}
-          onEnded={advance}
+          onPlay={() => {
+            consecutiveErrorsRef.current = 0;
+            startedRef.current = true;
+            setStarted(true);
+            setIsPlaying(true);
+            setAutoplayBlocked(false);
+          }}
+          onPause={() => setIsPlaying(false)}
+          onEnded={() => {
+            setIsPlaying(false);
+            advance();
+          }}
           onError={() => {
             const c = currentRef.current;
             if (c?.kind === "text" && c.body?.trim()) {
-              if (textTimerRef.current) window.clearTimeout(textTimerRef.current);
+              clearTextTimer();
               textTimerRef.current = window.setTimeout(advance, TEXT_CARD_DURATION_MS);
             } else {
-              advance();
+              handleTrackError(c?.title || segmentLabel(c) || "Audio segment");
             }
           }}
         />
@@ -329,7 +563,7 @@ export default function StationPlayer({
 
       <ol className="queue">
         {queue.map((segment, segmentIndex) => (
-          <li key={segment.id} className={segmentIndex === index ? "active" : ""}>
+          <li key={segment.id} className={segmentIndex === safeIndex ? "active" : ""}>
             <button onClick={() => selectSegment(segmentIndex)} type="button">
               <span className="queue-kind">{segment.kind}</span>
               <span>{segment.title || segmentLabel(segment)}</span>
@@ -341,7 +575,7 @@ export default function StationPlayer({
   );
 }
 
-function segmentLabel(segment: Segment | null): string {
+function segmentLabel(segment: StationSegment | null): string {
   if (!segment) return "";
   switch (segment.kind) {
     case "music":
@@ -359,26 +593,10 @@ function segmentLabel(segment: Segment | null): string {
   }
 }
 
-function audioPlayableUrl(segment: Segment): string {
+function audioPlayableUrl(segment: StationSegment): string {
   if (segment.kind === "music") {
     if (segment.song?.youtubeUrl) return "";
     return segment.audioUrl;
   }
-  if (segment.kind === "text") {
-    return segment.audioUrl;
-  }
   return segment.audioUrl;
-}
-
-function segmentIsPlayable(segment: Segment): boolean {
-  if (segment.kind === "music") {
-    if (segment.song?.youtubeUrl && youtubeVideoId(segment.song.youtubeUrl)) return true;
-    if (segment.song?.embedSourceKind === "iframe_allowed" && segment.song.embedIframeUrl) return true;
-    if (segment.audioUrl) return true;
-    return false;
-  }
-  // Keep text cards in rotation even when narration audio is missing.
-  // This avoids "disappearing" updates when custom TTS generation fails.
-  if (segment.kind === "text") return Boolean(segment.body?.trim()) || Boolean(segment.audioUrl);
-  return Boolean(segment.audioUrl);
 }

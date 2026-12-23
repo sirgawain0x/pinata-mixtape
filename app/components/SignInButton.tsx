@@ -7,6 +7,7 @@ import { isAddress } from "viem";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { hasPrivyRecoveryLogin } from "../../lib/privy-recovery-login";
 import { resolveSmartAccountAddress } from "../../lib/smart-wallet";
+import { useLensSession } from "../context/LensSessionContext";
 
 const APP_BASE = "/app";
 const SIGN_IN_STARTUP_TIMEOUT_MS = 20_000;
@@ -43,6 +44,7 @@ export function SignInButton({
     }
   });
   const { wallets } = useWallets();
+  const lensSession = useLensSession();
   const [startupTimedOut, setStartupTimedOut] = useState(false);
   const [smartAccountAddress, setSmartAccountAddress] = useState<string | null>(
     initialCreator?.address ?? null
@@ -415,6 +417,20 @@ export function SignInButton({
                       >
                         Host a station
                       </Link>
+                    ) : null}
+                    {sessionReady ? (
+                      <button
+                        type="button"
+                        className="account-menu-item"
+                        onClick={() => {
+                          closeDrawer();
+                          lensSession.openConnectModal();
+                        }}
+                      >
+                        {lensSession.selectedAccount
+                          ? `Lens: ${lensSession.selectedAccount.label}`
+                          : "Connect Lens"}
+                      </button>
                     ) : null}
                     {sessionReady ? (
                       <button

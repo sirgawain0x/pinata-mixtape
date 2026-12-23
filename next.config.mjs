@@ -13,13 +13,23 @@ const defaultEmbedFrameHosts = [
   "https://embed.music.apple.com"
 ];
 
-/** Alchemy Account Kit + Turnkey (required for sign-in modal). */
+const privyAuthOrigin = (() => {
+  const raw = process.env.NEXT_PUBLIC_PRIVY_AUTH_DOMAIN?.trim();
+  if (!raw) return "https://privy.creativeplatform.xyz";
+  try {
+    return new URL(raw.startsWith("http") ? raw : `https://${raw}`).origin;
+  } catch {
+    return "https://privy.creativeplatform.xyz";
+  }
+})();
+
+/** Alchemy Account Kit + Turnkey + Unified Privy (required for sign-in modal). */
 const defaultAuthFrameHosts = [
   "https://auth.turnkey.com",
   "https://accounts.google.com",
   "https://auth.privy.io",
   "https://*.auth.privy.io",
-  "https://privy.air.creativeplatform.xyz",
+  privyAuthOrigin,
   "https://hcaptcha.com",
   "https://*.hcaptcha.com",
   "https://newassets.hcaptcha.com"
@@ -35,7 +45,7 @@ const defaultAuthConnectHosts = [
   "https://www.googleapis.com",
   "https://auth.privy.io",
   "https://*.auth.privy.io",
-  "https://privy.air.creativeplatform.xyz",
+  privyAuthOrigin,
   "https://api.privy.io",
   "https://*.privy.io",
   "https://verify.walletconnect.com",
@@ -59,7 +69,7 @@ const defaultScriptHosts = [
   "https://accounts.google.com",
   "https://auth.privy.io",
   "https://*.auth.privy.io",
-  "https://privy.air.creativeplatform.xyz",
+  privyAuthOrigin,
   "https://hcaptcha.com",
   "https://*.hcaptcha.com",
   "https://newassets.hcaptcha.com"
@@ -200,23 +210,36 @@ const nextConfig = {
     ];
   },
   async headers() {
+    const baseDirectives = [
+      "default-src 'self'",
+      `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${allScriptHosts.join(" ")}`,
+      `style-src 'self' 'unsafe-inline' ${allStyleHosts.join(" ")}`,
+      `img-src 'self' blob: data: ${allImgHosts.join(" ")}`,
+      `font-src 'self'`,
+      `frame-src 'self' ${allFrameHosts.join(" ")}`,
+      `media-src 'self' blob: ${allMediaHosts.join(" ")}`,
+      `connect-src 'self' ${allConnectHosts.join(" ")}`
+    ];
+    const embedFrameAncestors =
+      "frame-ancestors 'self' https://tv.creativeplatform.xyz https://*.creativeplatform.xyz http://localhost:3000 http://localhost:3001";
     return [
       {
-        // Keep wallet-app CSP on product routes; skip marketing HTML (needs CDNs).
-        source: "/((?!api/marketing$).*)",
+        // Embeddable player/playlist/station routes for Creative TV (e.g. /chones)
+        source: "/(embed|m|s)/:path*",
         headers: [
           {
             key: "Content-Security-Policy",
-            value: [
-              "default-src 'self'",
-              `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${allScriptHosts.join(" ")}`,
-              `style-src 'self' 'unsafe-inline' ${allStyleHosts.join(" ")}`,
-              `img-src 'self' blob: data: ${allImgHosts.join(" ")}`,
-              `font-src 'self'`,
-              `frame-src 'self' ${allFrameHosts.join(" ")}`,
-              `media-src 'self' blob: ${allMediaHosts.join(" ")}`,
-              `connect-src 'self' ${allConnectHosts.join(" ")}`
-            ].join("; ")
+            value: [...baseDirectives, embedFrameAncestors].join("; ")
+          }
+        ]
+      },
+      {
+        // Keep wallet-app CSP on non-embed product routes; skip marketing HTML (needs CDNs).
+        source: "/((?!api/marketing$|embed/|m/|s/).*)",
+        headers: [
+          {
+            key: "Content-Security-Policy",
+            value: [...baseDirectives, "frame-ancestors 'self'"].join("; ")
           }
         ]
       }

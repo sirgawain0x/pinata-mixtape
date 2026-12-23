@@ -10,7 +10,7 @@ export async function GET(request: Request) {
   const q = url.searchParams.get("q") ?? "";
   const creator = await getCurrentCreator();
   const [mixes, songs] = await Promise.all([
-    listMixes(q, { publicOnly: !creator, viewerCreatorId: creator?.id ?? null }),
+    listMixes(q, { publicOnly: !creator, viewerCreatorId: creator?.id ?? null, excludeEmpty: !creator }),
     listSongs(q, 10, { publicOnly: !creator, viewerCreatorId: creator?.id ?? null })
   ]);
   return Response.json({

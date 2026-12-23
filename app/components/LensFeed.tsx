@@ -65,8 +65,8 @@ export default function LensFeed({ refreshKey = 0, creatorId }: { refreshKey?: n
       <strong>{post.author}</strong><time dateTime={post.timestamp}>{new Date(post.timestamp).toLocaleDateString()}</time>
       <p>{post.content}</p>
       <div className="mt-post-actions">
-        <button type="button" aria-pressed={post.hyped} disabled={lens.busy} onClick={() => { if (!lens.account) { setAccountOpen(true); void lens.findAccounts(); } else void act(post, post.hyped ? "unhype" : "hype"); }}>♡ {post.hyped ? "Hyped" : "Hype"} · {post.upvotes}</button>
-        {lens.account.toLowerCase() === post.authorAddress.toLowerCase() ? <>
+        <button type="button" aria-pressed={post.hyped} disabled={lens.busy} onClick={() => { if (!lens.account) { lens.openConnectModal(); } else void act(post, post.hyped ? "unhype" : "hype"); }}>♡ {post.hyped ? "Hyped" : "Hype"} · {post.upvotes}</button>
+        {lens.account && lens.account.toLowerCase() === post.authorAddress.toLowerCase() ? <>
           <button type="button" disabled={lens.busy} onClick={() => { setEditing(post); setEditText(post.content); }}>Edit</button>
           <button type="button" disabled={lens.busy} onClick={() => setDeleting(post)}>Delete</button>
         </> : null}
