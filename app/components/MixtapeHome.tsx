@@ -9,6 +9,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import type { Creator, Mix, Station } from "../mixtape-app";
 import type { Song } from "../../lib/mixtapes";
 import { isTrackHiddenFromPublicPlayback } from "../../lib/track-playback-policy";
+import WalletAvatar from "./WalletAvatar";
 import SignInButton from "./SignInButton";
 import MixtapeEditor from "./MixtapeEditor";
 import DesignDialog from "./DesignDialog";
@@ -40,7 +41,6 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
   const [postRefresh, setPostRefresh] = useState(0);
   const [postOpen, setPostOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<{ mixes: Mix[]; songs: Song[] } | null>(null);
@@ -138,10 +138,13 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
       <header className="mt-header">
         <Link href="/" className="mt-brand" aria-label="Creative Mixtape home"><MixtapeMark/><span>MIXTAPE</span></Link>
         <nav className="mt-header-nav" aria-label="Main navigation">
-          {creator ? <Link href="/?page=me" className={`mt-me ${mine ? "mt-selected" : ""}`} aria-current={mine ? "page" : undefined}>ME</Link> : null}
+          {creator && (
+            <Link href="/?page=me" className="mt-me" aria-label="My page" aria-current={mine ? "page" : undefined}>
+              <WalletAvatar address={creator.walletAddress} />
+            </Link>
+          )}
           <div className="mt-auth"><SignInButton initialCreator={initialCreator ? { address: initialCreator.walletAddress } : null}
             onChange={onAuthChange} onNewTape={startPlaylist}/></div>
-          <button type="button" className={`mt-menu-button ${menuOpen ? "mt-selected" : ""}`} aria-expanded={menuOpen} aria-label="Open navigation" onClick={() => setMenuOpen(true)}>☰</button>
         </nav>
       </header>
       <nav className="mt-create-bar" aria-label="Create and explore">
@@ -220,9 +223,6 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
       onForm={() => { setAssistantOpen(false); if (creator) setEditor({ mix: null }); else requestSignIn(); }}/> : null}
     {postOpen ? <PostComposer mixes={initialMixes} initialMixId={selectedMix?.isPublic ? selectedMix.id : undefined} onClose={() => { setPostOpen(false); setPostRefresh((value) => value + 1); }}/> : null}
     {profileOpen && creator ? <ProfileEditor creator={creator} onClose={() => setProfileOpen(false)} onSaved={(next) => { setCreator(next); router.refresh(); }}/>: null}
-    {menuOpen ? <DesignDialog title="Explore Mixtape" onClose={() => setMenuOpen(false)}><nav className="mt-menu-links" aria-label="Explore">
-      {[{ href: "/", label: "Home" }, { href: "/?page=me", label: "My page", private: true }, { href: "/?page=playlists", label: "Playlists" }, { href: "/?page=tracks", label: "Tracks" }, { href: "/dashboard", label: "Creator studio", private: true }].filter(item => !item.private || creator).map((item) => <Link key={item.href} href={item.href} onClick={() => setMenuOpen(false)}>{item.label} ↗</Link>)}
-    </nav></DesignDialog> : null}
     {searchOpen ? <DesignDialog title="Find your next rotation" className="mt-search-sheet" onClose={() => setSearchOpen(false)}>
       <form className="mt-search-form" onSubmit={(event) => { event.preventDefault(); searchInputRef.current?.focus(); }}>
         <MixtapeIcon name="search"/><input ref={searchInputRef} data-dialog-autofocus autoFocus value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search playlists and tracks" placeholder="Artist, song, genre, or playlist"/><button type="submit" aria-label="Search"><MixtapeIcon name="arrow"/></button>

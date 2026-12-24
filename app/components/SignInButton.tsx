@@ -326,7 +326,7 @@ export function SignInButton({
       <div className="account-menu" ref={menuRef}>
         <button
           ref={triggerRef}
-          className="btn-led account-menu-trigger"
+          className="account-menu-trigger"
           onClick={() => {
             setIsOpen((v) => !v);
             setPanel("menu");
@@ -338,12 +338,7 @@ export function SignInButton({
           aria-controls="account-drawer"
           aria-label={displayAddress ? `My Account ${short}` : "My Account"}
         >
-          {isPending && !displayAddress ? "Connecting…" : displayAddress ? (
-            <>
-              <span className="account-trigger-label">My Account&nbsp;</span>
-              <span>{short}</span>
-            </>
-          ) : "My Account"}
+          {isPending && !displayAddress ? "Connecting…" : short}
         </button>
         {passkeyLinkStatus && !drawerVisible ? (
           <p className="account-metoken-status account-link-status" role="status">
@@ -412,15 +407,17 @@ export function SignInButton({
                         New tape
                       </button>
                     ) : null}
-                    {sessionReady ? (
-                      <Link
-                        className="account-menu-item"
-                        href="/dashboard"
-                        onClick={closeDrawer}
-                      >
-                        Host a station
+                    {[
+                      { href: "/", label: "Home" },
+                      { href: "/?page=me", label: "My page", private: true },
+                      { href: "/?page=playlists", label: "Playlists" },
+                      { href: "/?page=tracks", label: "Tracks" },
+                      { href: "/dashboard", label: "Creator studio", private: true },
+                    ].filter(item => !item.private || sessionReady).map(item => (
+                      <Link key={item.href} className="account-menu-item" href={item.href} onClick={closeDrawer}>
+                        {item.label}
                       </Link>
-                    ) : null}
+                    ))}
                     {sessionReady ? (
                       <button
                         type="button"
