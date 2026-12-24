@@ -89,7 +89,7 @@ async function checkHasValidKey(
   if (typeof payload?.result !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(payload.result)) {
     return false;
   }
-  return BigInt(payload.result) !== 0n;
+  return BigInt(payload.result) !== BigInt(0);
 }
 
 export async function hasActiveCreativePass(
