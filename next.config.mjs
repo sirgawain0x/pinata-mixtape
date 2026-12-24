@@ -289,6 +289,11 @@ const nextConfig = {
         source: "/icons/:path*",
         destination: rootSeoRewrite("/icons/:path*"),
         basePath: false
+      },
+      {
+        source: "/ads.txt",
+        destination: rootSeoRewrite("/ads.txt"),
+        basePath: false
       }
     ];
   },

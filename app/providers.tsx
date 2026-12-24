@@ -9,6 +9,7 @@ import { MIXTAPE_PRIVY_LOGIN_METHODS } from "../lib/privy-client-config";
 import { LensSessionProvider } from "./context/LensSessionContext";
 import { ConnectLensModal } from "./components/ConnectLensModal";
 import { PwaRegistrar } from "./components/PwaRegistrar";
+import { AdFreeMembershipSync } from "./components/AdFreeMembershipSync";
 
 type Props = {
   children: ReactNode;
@@ -44,6 +45,7 @@ export function Providers({ children }: Props) {
       <QueryClientProvider client={queryClient}>
         <LensSessionProvider>
           <PwaRegistrar />
+          <AdFreeMembershipSync />
           {children}
           <ConnectLensModal />
         </LensSessionProvider>

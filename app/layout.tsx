@@ -1,8 +1,10 @@
 import type { Metadata, Viewport } from "next";
+import { cookies } from "next/headers";
 import { IBM_Plex_Sans, IBM_Plex_Mono, Space_Grotesk } from "next/font/google";
 import "./globals.css";
 import "./mixtape.css";
 import { Providers } from "./providers";
+import { AD_FREE_COOKIE_NAME } from "../lib/ad-free";
 import { absoluteUrl, appAbsoluteUrl, defaultOgImageUrl, serializeJsonLd, siteOrigin } from "../lib/seo";
 
 const body = IBM_Plex_Sans({ subsets: ["latin"], weight: ["400", "500", "600", "700"], variable: "--plex" });
@@ -82,15 +84,20 @@ const jsonLd = {
   ],
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const isAdFree = (await cookies()).get(AD_FREE_COOKIE_NAME)?.value === "1";
+
   return (
     <html lang="en" className={`${body.variable} ${mono.variable} ${headings.variable}`}>
       <head>
-        <script
-          async
-          src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7793099436624372"
-          crossOrigin="anonymous"
-        />
+        <meta name="google-adsense-account" content="ca-pub-7793099436624372" />
+        {!isAdFree ? (
+          <script
+            async
+            src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7793099436624372"
+            crossOrigin="anonymous"
+          />
+        ) : null}
       </head>
       <body>
         <script
