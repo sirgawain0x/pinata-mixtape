@@ -75,6 +75,40 @@ const defaultScriptHosts = [
   "https://newassets.hcaptcha.com"
 ];
 
+/** Hosts allowed to load Google AdSense scripts, frames, beacons, and assets. */
+const defaultAdSenseScriptHosts = [
+  "https://pagead2.googlesyndication.com",
+  "https://*.googlesyndication.com",
+  "https://*.doubleclick.net",
+  "https://*.adtrafficquality.google",
+  "https://www.googleadservices.com",
+  "https://www.google.com",
+  "https://fundingchoicesmessages.google.com"
+];
+
+const defaultAdSenseFrameHosts = [
+  "https://googleads.g.doubleclick.net",
+  "https://*.doubleclick.net",
+  "https://*.googlesyndication.com",
+  "https://*.adtrafficquality.google",
+  "https://www.google.com",
+  "https://fundingchoicesmessages.google.com"
+];
+
+const defaultAdSenseConnectHosts = [
+  "https://pagead2.googlesyndication.com",
+  "https://*.googlesyndication.com",
+  "https://*.doubleclick.net",
+  "https://*.adtrafficquality.google",
+  "https://www.google.com",
+  "https://fundingchoicesmessages.google.com"
+];
+
+const defaultAdSenseImgHosts = [
+  "https://www.gstatic.com",
+  "https://*.gstatic.com"
+];
+
 /** Hosts allowed to load styles via style-src (hCaptcha injects inline stylesheet rules). */
 const defaultStyleHosts = [
   "https://hcaptcha.com",
@@ -104,7 +138,10 @@ function mergeCspHosts(defaults, envKey) {
 }
 
 function cspFrameHosts() {
-  return mergeCspHosts([...defaultEmbedFrameHosts, ...defaultAuthFrameHosts], "MIXTAPE_EMBED_IFRAME_HOSTS");
+  return mergeCspHosts(
+    [...defaultEmbedFrameHosts, ...defaultAuthFrameHosts, ...defaultAdSenseFrameHosts],
+    "MIXTAPE_EMBED_IFRAME_HOSTS"
+  );
 }
 
 function cspConnectHosts() {
@@ -115,14 +152,15 @@ function cspConnectHosts() {
       "https://api.lens.xyz",
       "https://rpc.lens.xyz",
       "https://*.livepeercdn.com",
-      ...defaultAuthConnectHosts
+      ...defaultAuthConnectHosts,
+      ...defaultAdSenseConnectHosts
     ],
     "MIXTAPE_CSP_CONNECT_HOSTS"
   );
 }
 
 function cspScriptHosts() {
-  return mergeCspHosts(defaultScriptHosts, "MIXTAPE_CSP_SCRIPT_HOSTS");
+  return mergeCspHosts([...defaultScriptHosts, ...defaultAdSenseScriptHosts], "MIXTAPE_CSP_SCRIPT_HOSTS");
 }
 
 function cspStyleHosts() {
@@ -130,7 +168,7 @@ function cspStyleHosts() {
 }
 
 function cspImgHosts() {
-  const imgHosts = new Set([...cspFrameHosts(), ...cspConnectHosts()]);
+  const imgHosts = new Set([...cspFrameHosts(), ...cspConnectHosts(), ...defaultAdSenseImgHosts]);
   return [...imgHosts];
 }
 
