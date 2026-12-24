@@ -1,4 +1,4 @@
-import { createPublicClient, erc20Abi, getAddress, http, isAddress, parseEventLogs, zeroAddress, type Address, type Hex, type TransactionReceipt } from "viem";
+import { createPublicClient, fallback, erc20Abi, getAddress, http, isAddress, parseEventLogs, zeroAddress, type Address, type Hex, type TransactionReceipt } from "viem";
 import { base } from "viem/chains";
 import { chainId, getAlchemyRpcUrl } from "./chain";
 import { curveAbi, diamond, token, usdc, vault, type Quote } from "./crtvai";
@@ -23,7 +23,13 @@ export function paymentLog(order: Order, payer: Address, receipt: Pick<Transacti
 
 export async function checkout(creator: { id: number; walletAddress: string }, treasury: Address, proof?: {id: string; hash: Hex}) {
   const payer = getAddress(creator.walletAddress);
-  const client = createPublicClient({ chain: base, transport: http(getAlchemyRpcUrl()) });
+  const endpoints = [...new Set([getAlchemyRpcUrl(), base.rpcUrls.default.http[0]])];
+  const client = createPublicClient({
+    chain: base,
+    transport: fallback(endpoints.map(url => http(url, {
+      retryCount: 0, timeout: 5000, fetchOptions: { cache: "no-store" }
+    })), { retryCount: 1 })
+  });
   if (await client.getChainId() !== base.id || payer === treasury) throw Error("Invalid payment configuration");
   if (proof) {
     const order = await sqlGet<Order>("SELECT * FROM playlist_ai_orders WHERE id=? AND creator_id=?", [proof.id, creator.id]);
@@ -40,17 +46,20 @@ export async function checkout(creator: { id: number; walletAddress: string }, t
 
   const block = await client.getBlock();
   if (Math.abs(Date.now() / 1000 - Number(block.timestamp)) > 30) throw Error("Stale RPC");
-  const mint = (deposit: bigint) => client.readContract({
-    address: diamond, abi: curveAbi, functionName: "calculateMeTokensMinted",
-    args: [token, deposit], blockNumber: block.number
+  // Read the curve, hub and balances in one snapshot without requiring archive access.
+  const mint = (deposit: bigint) => ({
+    address: diamond, abi: curveAbi, functionName: "calculateMeTokensMinted", args: [token, deposit]
+  } as const);
+  const balanceOf = (address: Address) => ({
+    address, abi: erc20Abi, functionName: "balanceOf", args: [payer]
+  } as const);
+  const [amount, balance, usdcBalance, mintEstimate, hub] = await client.multicall({
+    allowFailure: false,
+    contracts: [
+      mint(BigInt(50_000)), balanceOf(token), balanceOf(usdc), mint(BigInt(1_000_000)),
+      { address: diamond, abi: METOKENS_ABI, functionName: "getHubInfo", args: [BigInt(2)] }
+    ]
   });
-  const balanceOf = (address: Address) => client.readContract({
-    address, abi: erc20Abi, functionName: "balanceOf", args: [payer], blockNumber: block.number
-  });
-  const [amount, balance, usdcBalance, mintEstimate, hub] = await Promise.all([
-    mint(BigInt(50_000)), balanceOf(token), balanceOf(usdc), mint(BigInt(1_000_000)),
-    client.readContract({address: diamond, abi: METOKENS_ABI, functionName: "getHubInfo", args: [BigInt(2)], blockNumber: block.number})
-  ]);
   if (!hub.active || hub.vault.toLowerCase() !== vault || hub.asset.toLowerCase() !== usdc) throw Error("Hub mismatch");
   if (amount <= BigInt(0) || mintEstimate <= BigInt(0)) throw Error("Invalid curve quote");
   const id = crypto.randomUUID();

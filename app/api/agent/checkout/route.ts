@@ -26,7 +26,10 @@ export async function POST(request: Request) {
       }
     }
     return Response.json({error: "Transfer did not match the order. Keep your receipt."}, {status: 409});
-  } catch {
-    return Response.json({error: "Unable to confirm with Base. Please retry."}, {status: 503});
+  } catch (error) {
+    // Avoid logging RPC URLs, wallet data or credentials.
+    const kind = error instanceof Error ? error.name : "Unknown";
+    console.warn("Playlist checkout failed", { kind, quote: body?.action === "quote" });
+    return Response.json({error: "Unable to confirm with Base. Please retry. (" + (/^[A-Za-z]+Error$/.test(kind) ? kind : "checkout") + ")"}, {status: 503});
   }
 }
