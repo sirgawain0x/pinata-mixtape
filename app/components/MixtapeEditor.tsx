@@ -1,5 +1,8 @@
 "use client";
 
+import { PlaylistCheckout } from "./PlaylistCheckout";
+import { usePlaylistUsage } from "./usePlaylistUsage";
+
 import { FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLogin, usePrivy } from "@privy-io/react-auth";
 import type { EmbedSourceKind } from "../../lib/embed-sources";
@@ -174,6 +177,7 @@ export default function MixtapeEditor({
   const [finderTab, setFinderTab] = useState<"youtube" | "musicbrainz">("youtube");
   const [moreOptionsOpen, setMoreOptionsOpen] = useState(false);
   const [manualTrackOpen, setManualTrackOpen] = useState(false);
+  const { exhausted, payer, setCredit, notice: usageNotice, updateUsage } = usePlaylistUsage();
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiBusyMode, setAiBusyMode] = useState<EditorAiMode | null>(null);
   const [hasAiSuggestions, setHasAiSuggestions] = useState(Boolean(initialDraft && !mix));
@@ -382,7 +386,7 @@ export default function MixtapeEditor({
   }
 
   async function fillWithAi(mode: EditorAiMode = "fill") {
-    if (aiBusy) return;
+    if (aiBusy || exhausted) return;
     const note = aiPrompt.trim();
     const requestSnapshot = latestFormRef.current;
     const hasSeed =
@@ -426,6 +430,7 @@ export default function MixtapeEditor({
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      updateUsage(response);
       const data = await readJson<{ reply?: string; draft?: MixInput | null }>(response);
       if (controller.signal.aborted) return;
       if (!response.ok) {
@@ -627,6 +632,8 @@ export default function MixtapeEditor({
         <p className="eyebrow">{mix ? "Make it yours" : "Start a new rotation"}</p>
 
         <div className="editor-ai-bar">
+          {usageNotice && <p className="editor-ai-status" role="status">{usageNotice}</p>}
+          {exhausted && payer && <PlaylistCheckout key={payer} payer={payer} onCredit={setCredit} />}
           <label className="eyebrow" htmlFor={aiPromptId}>Fill with AI</label>
           <div className="editor-ai-row">
             <input
@@ -634,7 +641,7 @@ export default function MixtapeEditor({
               type="text"
               placeholder="Describe the vibe (e.g. sunny rooftop soul for Saturday brunch)…"
               value={aiPrompt}
-              disabled={aiBusy}
+              disabled={aiBusy || exhausted}
               onChange={(event) => setAiPrompt(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -646,7 +653,7 @@ export default function MixtapeEditor({
             <button
               type="button"
               className="secondary-button"
-              disabled={aiBusy}
+              disabled={aiBusy || exhausted}
               onClick={() => void fillWithAi("fill")}
             >
               {aiBusyMode === "fill" ? "Filling…" : "Fill with AI"}
@@ -655,7 +662,7 @@ export default function MixtapeEditor({
               <button
                 type="button"
                 className="secondary-button editor-ai-regenerate"
-                disabled={aiBusy}
+                disabled={aiBusy || exhausted}
                 title="Refresh AI-suggested details and tracks while keeping your manual edits and tracks."
                 onClick={() => void fillWithAi("regenerate")}
               >

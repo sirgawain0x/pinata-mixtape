@@ -60,6 +60,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
   }
 
   function startPlaylist(initialPrompt = "") {
+    if (!signedIn) return requestSignIn();
     setAssistantInitialPrompt(initialPrompt);
     setAssistantOpen(true);
   }

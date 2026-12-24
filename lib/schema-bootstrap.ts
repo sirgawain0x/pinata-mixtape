@@ -153,6 +153,26 @@ export const STATION_SCHEMA_DDL = `
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 
+  CREATE TABLE IF NOT EXISTS playlist_ai_orders (
+    id TEXT PRIMARY KEY,
+    creator_id INTEGER NOT NULL REFERENCES creators(id),
+    treasury TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    start_block INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    tx TEXT UNIQUE,
+    lease TEXT,
+    reserved_until INTEGER,
+    spent INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS ai_orders_creator ON playlist_ai_orders(creator_id, spent);
+
+  CREATE TABLE IF NOT EXISTS playlist_ai_usage (
+    creator_id INTEGER PRIMARY KEY REFERENCES creators(id) ON DELETE CASCADE,
+    used INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
+    member INTEGER NOT NULL DEFAULT 0 CHECK (member IN (0, 1))
+  );
+
   CREATE TABLE IF NOT EXISTS stations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     creator_id INTEGER NOT NULL,

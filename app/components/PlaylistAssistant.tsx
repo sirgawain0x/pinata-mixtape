@@ -1,5 +1,8 @@
 "use client";
 
+import { PlaylistCheckout } from "./PlaylistCheckout";
+import { usePlaylistUsage } from "./usePlaylistUsage";
+
 import Link from "next/link";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import type { Mix, Track } from "../mixtape-app";
@@ -77,6 +80,7 @@ export default function PlaylistAssistant({
   onReview: (draft: Partial<Mix>) => void;
   onRequireSignIn?: (draft: Partial<Mix>) => void;
 }) {
+  const { exhausted, payer, setCredit, notice: usageNotice, updateUsage } = usePlaylistUsage();
   const [messages, setMessages] = useState<Message[]>([]);
   const [prompt, setPrompt] = useState(initialPrompt);
   const [draft, setDraft] = useState<MixInput | null>(null);
@@ -92,7 +96,7 @@ export default function PlaylistAssistant({
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!prompt.trim() || busy) return;
+    if (!prompt.trim() || busy || exhausted) return;
     const next: Message[] = [...messages, { role: "user", content: prompt.trim() }];
     setMessages(next);
     setPrompt("");
@@ -108,6 +112,7 @@ export default function PlaylistAssistant({
         body: JSON.stringify({ messages: next.slice(-15), previousDraft }),
         signal: controller.signal,
       });
+      updateUsage(response);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not reach Mixtape Agent.");
       setMessages([...next, { role: "assistant", content: data.reply }]);
@@ -153,7 +158,9 @@ export default function PlaylistAssistant({
         ))}
         {busy ? <p className="mt-note" role="status">Finding your sound…</p> : null}
       </div>
-      <form className="mt-prompt-form" onSubmit={send}>
+      {usageNotice && <p className="mt-note" role="status">{usageNotice}</p>}
+      {exhausted && payer && <PlaylistCheckout key={payer} payer={payer} onCredit={setCredit} />}
+      {!exhausted && <form className="mt-prompt-form" onSubmit={send}>
         <textarea
           aria-label="Message Mixtape Agent"
           placeholder="Find chill rooftop soul songs or build a sunset playlist…"
@@ -166,7 +173,7 @@ export default function PlaylistAssistant({
         <button aria-label="Send message" type="submit" disabled={busy || !prompt.trim()}>
           <MixtapeIcon name="arrow" />
         </button>
-      </form>
+      </form>}
       {error ? <p role="alert" className="mt-error">{error}</p> : null}
       {matchedMixes.length > 0 ? (
         <section className="mt-draft-preview" aria-label="Matching Mixtape playlists">
