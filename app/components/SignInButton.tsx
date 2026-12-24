@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { hasPrivyRecoveryLogin } from "../../lib/privy-recovery-login";
 import { resolveSmartAccountAddress } from "../../lib/smart-wallet";
 import { useLensSession } from "../context/LensSessionContext";
+import WalletBalances from "./WalletBalances";
 
 const APP_BASE = "/app";
 const SIGN_IN_STARTUP_TIMEOUT_MS = 20_000;
@@ -393,6 +394,7 @@ export function SignInButton({
                       {displayAddress || "Resolving smart wallet…"}
                       {copied ? <em>Copied</em> : null}
                     </button>
+                    {sessionReady && displayAddress ? <WalletBalances address={displayAddress} /> : null}
                   </div>
                   <div className="account-menu-actions">
                     {!sessionReady ? (

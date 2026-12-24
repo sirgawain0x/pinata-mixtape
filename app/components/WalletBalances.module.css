@@ -1,0 +1,27 @@
+.balances {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  padding-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.balances > div:first-child, .balances > div > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-block: 5px;
+}
+.balances small { font-size: 12px; opacity: .8; line-height: 1.4; }
+.balances button {
+  color: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  min-height: 34px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.balances strong { overflow-wrap: anywhere; }

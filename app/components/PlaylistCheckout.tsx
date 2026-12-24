@@ -93,7 +93,7 @@ export function PlaylistCheckout({payer, onCredit}: {payer: string; onCredit: (c
   return <section aria-label="AI checkout" aria-busy={busy}>
     {pending ? <button className="mt-primary" type="button" disabled={busy} onClick={() => run("resume")}>Check pending transaction</button> : <>
       {quote && <>
-        <p>Balance · {units(quote.balance)} CRTVAI</p>
+        <p>Base balance · {formatUnits(BigInt(quote.usdcBalance), 6)} USDC · {units(quote.balance)} CRTVAI</p>
         {BigInt(quote.balance) >= BigInt(quote.amount)
           ? <button type="button" className="mt-primary" disabled={busy} onClick={() => run("pay")}>Buy 1 AI request for {units(quote.amount)} CRTVAI</button>
           : BigInt(quote.usdcBalance) >= BigInt(1_000_000)
