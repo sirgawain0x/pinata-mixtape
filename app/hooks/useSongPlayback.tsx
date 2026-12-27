@@ -2,8 +2,13 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { mountYoutubePlayer } from "../../lib/youtube-iframe-api";
-import { resolvePlaybackSource, type PlaybackSourceKind, type SongPlaybackFields } from "../../lib/song-playback";
+import {
+  resolvePlaybackSource,
+  type PlaybackSourceKind,
+  type SongPlaybackFields
+} from "../../lib/song-playback";
 import LivepeerSongBridge from "../components/LivepeerSongBridge";
+import { useMediaSession } from "./useMediaSession";
 
 type Props = {
   song: SongPlaybackFields;
@@ -19,6 +24,7 @@ type YtPlayerInstance = {
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState: () => number;
+  seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
 };
 
 export type SongPlaybackControls = {
@@ -35,24 +41,33 @@ export type SongPlaybackControls = {
   livepeerPlaybackId?: string;
   youtubeContainerId?: string;
   iframeUrl?: string;
+  audioElement: HTMLAudioElement | null;
   audioRef: React.RefObject<HTMLAudioElement | null>;
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   onLivepeerTime?: (current: number, duration: number) => void;
   onLivepeerPlaying?: (playing: boolean) => void;
 };
 
-export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onProgressChange }: Props): SongPlaybackControls {
+export function useSongPlayback({
+  song,
+  embedOrigin = "",
+  onPlayingChange,
+  onProgressChange
+}: Props): SongPlaybackControls {
   const source = useMemo(() => resolvePlaybackSource(song), [song]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ytPlayerRef = useRef<YtPlayerInstance | null>(null);
   const ytContainerId = useId();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
+  const [audioElement, setAudioElement] = useState<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playerReady, setPlayerReady] = useState(source.kind === "link_only");
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  void embedOrigin;
 
   const onLivepeerTime = useCallback((current: number, dur: number) => {
     setProgress(current);
@@ -85,9 +100,28 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
   }, [source.kind, source.youtubeVideoId, pinataAudioUrl, source.iframeUrl, source.livepeerPlaybackId]);
 
   useEffect(() => {
-    if (source.kind !== "pinata" || !pinataAudioUrl) return;
-    const audio = new Audio(pinataAudioUrl);
+    if (source.kind !== "pinata" || !pinataAudioUrl || typeof document === "undefined") {
+      setAudioElement(null);
+      return;
+    }
+
+    const audio = document.createElement("audio");
+    audio.src = pinataAudioUrl;
+    audio.preload = "auto";
+    audio.setAttribute("playsinline", "");
+    audio.setAttribute("x-webkit-airplay", "allow");
+    if ("disableRemotePlayback" in audio) {
+      audio.disableRemotePlayback = false;
+    }
+    audio.style.position = "fixed";
+    audio.style.width = "0";
+    audio.style.height = "0";
+    audio.style.opacity = "0";
+    audio.style.pointerEvents = "none";
+    audio.setAttribute("aria-hidden", "true");
+    document.body.appendChild(audio);
     audioRef.current = audio;
+    setAudioElement(audio);
 
     const onTime = () => {
       setProgress(audio.currentTime);
@@ -102,6 +136,7 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
     const onError = () => setError("Could not play hosted audio.");
 
     audio.addEventListener("timeupdate", onTime);
+    audio.addEventListener("loadedmetadata", onTime);
     audio.addEventListener("play", onPlay);
     audio.addEventListener("pause", onPause);
     audio.addEventListener("ended", onEnded);
@@ -111,11 +146,15 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
     return () => {
       audio.pause();
       audio.removeEventListener("timeupdate", onTime);
+      audio.removeEventListener("loadedmetadata", onTime);
       audio.removeEventListener("play", onPlay);
       audio.removeEventListener("pause", onPause);
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
+      audio.removeAttribute("src");
+      audio.remove();
       audioRef.current = null;
+      setAudioElement(null);
       setPlayerReady(false);
     };
   }, [pinataAudioUrl, source.kind]);
@@ -133,25 +172,33 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
       setIsPlaying(false);
     };
 
-    const unmount = mountYoutubePlayer(shell, source.youtubeVideoId, song.title ?? "YouTube player", {
-      onReady: ({ target }) => {
-        if (cancelled) return;
-        ytPlayerRef.current = target as YtPlayerInstance;
-        setPlayerReady(true);
-        setError(null);
-      },
-      onError: () => reportError("This YouTube video is unavailable or cannot be embedded."),
-      onAutoplayBlocked: () => reportError("Your browser blocked playback. Try the YouTube listening link."),
-      onStateChange: ({ data }) => {
-        const state = window.YT?.PlayerState;
-        if (cancelled || !state) return;
-        if (data === state.PLAYING) {
-          setIsPlaying(true);
+    const unmount = mountYoutubePlayer(
+      shell,
+      source.youtubeVideoId,
+      song.title ?? "YouTube player",
+      {
+        onReady: ({ target }) => {
+          if (cancelled) return;
+          ytPlayerRef.current = target as YtPlayerInstance;
+          setPlayerReady(true);
           setError(null);
+        },
+        onError: () => reportError("This YouTube video is unavailable or cannot be embedded."),
+        onAutoplayBlocked: () =>
+          reportError("Your browser blocked playback. Try the YouTube listening link."),
+        onStateChange: ({ data }) => {
+          const state = window.YT?.PlayerState;
+          if (cancelled || !state) return;
+          if (data === state.PLAYING) {
+            setIsPlaying(true);
+            setError(null);
+          }
+          if (data === state.PAUSED || data === state.ENDED) setIsPlaying(false);
         }
-        if (data === state.PAUSED || data === state.ENDED) setIsPlaying(false);
-      }
-    }, () => reportError("Could not connect to the YouTube controls. Try the YouTube listening link."));
+      },
+      () =>
+        reportError("Could not connect to the YouTube controls. Try the YouTube listening link.")
+    );
 
     const tick = window.setInterval(() => {
       const player = ytPlayerRef.current;
@@ -183,6 +230,37 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
     window.open(source.outboundUrl, "_blank", "noopener,noreferrer");
   }, [source.outboundUrl]);
 
+  const play = useCallback(() => {
+    setError(null);
+    if (source.kind === "pinata") {
+      const audio = audioRef.current;
+      if (!audio) return;
+      void audio.play().catch(() => setError("Playback blocked."));
+      return;
+    }
+    if (source.kind === "youtube") {
+      ytPlayerRef.current?.playVideo();
+      return;
+    }
+    if (source.kind === "livepeer") {
+      setIsPlaying(true);
+    }
+  }, [source.kind]);
+
+  const pause = useCallback(() => {
+    if (source.kind === "pinata") {
+      audioRef.current?.pause();
+      return;
+    }
+    if (source.kind === "youtube") {
+      ytPlayerRef.current?.pauseVideo();
+      return;
+    }
+    if (source.kind === "livepeer") {
+      setIsPlaying(false);
+    }
+  }, [source.kind]);
+
   const togglePlay = useCallback(() => {
     setError(null);
     if (source.kind === "link_only") {
@@ -207,7 +285,7 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
     if (source.kind === "livepeer") {
       setIsPlaying((prev) => !prev);
     }
-  }, [isPlaying, openOutbound, source.kind]);
+  }, [openOutbound, source.kind]);
 
   const seek = useCallback(
     (seconds: number) => {
@@ -218,13 +296,24 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
         setProgress(seconds);
       }
       if (source.kind === "youtube") {
-        const player = ytPlayerRef.current as YtPlayerInstance & { seekTo?: (s: number, a: boolean) => void };
-        player?.seekTo?.(seconds, true);
+        ytPlayerRef.current?.seekTo?.(seconds, true);
         setProgress(seconds);
       }
     },
     [source.kind]
   );
+
+  useMediaSession({
+    enabled: source.kind !== "link_only" && source.kind !== "iframe",
+    title: song.title ?? "Creative Mixtape",
+    artist: song.artist,
+    isPlaying,
+    position: progress,
+    duration,
+    onPlay: play,
+    onPause: pause,
+    onSeek: source.kind === "pinata" || source.kind === "youtube" ? seek : undefined
+  });
 
   return {
     sourceKind: source.kind,
@@ -240,6 +329,7 @@ export function useSongPlayback({ song, embedOrigin = "", onPlayingChange, onPro
     livepeerPlaybackId: source.livepeerPlaybackId,
     youtubeContainerId: source.kind === "youtube" ? ytContainerId : undefined,
     iframeUrl: source.kind === "iframe" ? source.iframeUrl : undefined,
+    audioElement,
     audioRef,
     iframeRef,
     onLivepeerTime,
@@ -251,13 +341,15 @@ export function SongPlaybackMedia({
   controls,
   showVideo = false,
   onLivepeerTime,
-  onLivepeerPlaying
+  onLivepeerPlaying,
+  onLivepeerMediaElement
 }: {
   controls: SongPlaybackControls;
   showVideo?: boolean;
   embedOrigin?: string;
   onLivepeerTime?: (current: number, duration: number) => void;
   onLivepeerPlaying?: (playing: boolean) => void;
+  onLivepeerMediaElement?: (el: HTMLVideoElement | null) => void;
 }) {
   const { sourceKind, livepeerPlaybackId, youtubeContainerId, iframeUrl, isPlaying } = controls;
 
@@ -265,6 +357,7 @@ export function SongPlaybackMedia({
     return (
       <LivepeerSongBridge
         isPlaying={isPlaying}
+        onMediaElement={onLivepeerMediaElement}
         onPlayingChange={onLivepeerPlaying}
         onTimeUpdate={onLivepeerTime}
         playbackId={livepeerPlaybackId}
@@ -275,7 +368,10 @@ export function SongPlaybackMedia({
 
   if (sourceKind === "youtube" && youtubeContainerId) {
     return (
-      <div className={showVideo ? "song-video-shell" : "song-yt-shell"} aria-hidden={showVideo ? undefined : true}>
+      <div
+        className={showVideo ? "song-video-shell" : "song-yt-shell"}
+        aria-hidden={showVideo ? undefined : true}
+      >
         <div id={youtubeContainerId} />
       </div>
     );

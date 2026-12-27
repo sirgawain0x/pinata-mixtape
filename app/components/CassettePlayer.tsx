@@ -9,6 +9,10 @@ type CassettePlayerProps = {
   trackIndex?: number;
   trackCount?: number;
   size?: "medium" | "mini";
+  onPrevious?: () => void;
+  onNext?: () => void;
+  canPrevious?: boolean;
+  canNext?: boolean;
 };
 
 export default function CassettePlayer({
@@ -19,7 +23,11 @@ export default function CassettePlayer({
   artist,
   trackIndex,
   trackCount,
-  size = "medium"
+  size = "medium",
+  onPrevious,
+  onNext,
+  canPrevious = true,
+  canNext = true
 }: CassettePlayerProps) {
   const label = canPlay ? (isPlaying ? "Pause" : "Play") : "No playable links";
   const isMini = size === "mini";
@@ -37,7 +45,10 @@ export default function CassettePlayer({
         <span className="cassette-label-band cassette-label-band-b" />
         <span className="cassette-label-band cassette-label-band-c" />
       </div>
-      <div className="cassette-display"><strong>{title}</strong>{artist ? <span>{artist}</span> : null}</div>
+      <div className="cassette-display">
+        <strong>{title}</strong>
+        {artist ? <span>{artist}</span> : null}
+      </div>
       <div className="cassette-window">
         <span className="cassette-reel cassette-reel-left" />
         <span className="cassette-tape" />
@@ -62,6 +73,17 @@ export default function CassettePlayer({
       </div>
 
       <div className="cassette-controls">
+        {onPrevious ? (
+          <button
+            aria-label="Previous track"
+            className="cassette-skip-btn"
+            disabled={!canPlay || !canPrevious}
+            onClick={onPrevious}
+            type="button"
+          >
+            ⏮
+          </button>
+        ) : null}
         <button className="tt-play" disabled={!canPlay} onClick={onToggle} type="button">
           <span
             aria-hidden="true"
@@ -69,9 +91,21 @@ export default function CassettePlayer({
           />
           {label}
         </button>
+        {onNext ? (
+          <button
+            aria-label="Next track"
+            className="cassette-skip-btn"
+            disabled={!canPlay || !canNext}
+            onClick={onNext}
+            type="button"
+          >
+            ⏭
+          </button>
+        ) : null}
         {canPlay && typeof trackIndex === "number" && typeof trackCount === "number" && trackCount > 0 ? (
           <span className="tt-track-counter">
-            {String(Math.min(trackIndex + 1, trackCount)).padStart(2, "0")} / {String(trackCount).padStart(2, "0")}
+            {String(Math.min(trackIndex + 1, trackCount)).padStart(2, "0")} /{" "}
+            {String(trackCount).padStart(2, "0")}
           </span>
         ) : null}
       </div>

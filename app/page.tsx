@@ -2,10 +2,11 @@ import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
 import MixtapeApp from "./mixtape-app";
 import MixtapeHome from "./components/MixtapeHome";
+import PartyTvDeck from "./components/PartyTvDeck";
 import { getCurrentCreator } from "../lib/auth";
 import { appAbsoluteUrl } from "../lib/seo";
 import { mixtapeAdminToken } from "../lib/mixtape-write";
-import { listMixMoments, listMixes, listSongs, seedMixes, seedMixMoments } from "../lib/mixtapes";
+import { getMix, listMixMoments, listMixes, listSongs, seedMixes, seedMixMoments } from "../lib/mixtapes";
 import { getCreator, listStations } from "../lib/stations";
 
 export function generateMetadata(): Metadata {
@@ -26,6 +27,24 @@ export default async function HomePage({ searchParams }: HomePageProps) {
   const creator = await getCurrentCreator();
 
   if (!creator) {
+    if (params?.view === "broadcast" && Number.isSafeInteger(initialSelectedId) && (initialSelectedId ?? 0) > 0) {
+      await seedMixes();
+      await seedMixMoments();
+      const [mix, moments] = await Promise.all([
+        getMix(initialSelectedId!),
+        listMixMoments(1)
+      ]);
+      if (mix && mix.isPublic) {
+        return (
+          <PartyTvDeck
+            backHref={mix.slug ? `/m/${mix.slug}` : "/"}
+            initialMoments={moments}
+            mix={mix}
+          />
+        );
+      }
+      redirect("/");
+    }
     if (params?.page === "me" || params?.editor === "new" || params?.view === "studio" || params?.view === "broadcast") {
       redirect("/");
     }

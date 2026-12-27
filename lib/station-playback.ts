@@ -43,6 +43,13 @@ export function nextStationIndex(currentIndex: number, queueLength: number): num
   return (Math.max(0, currentIndex) + 1) % queueLength;
 }
 
+/** Step backward continuously through a station queue, wrapping to the last track from index 0. */
+export function prevStationIndex(currentIndex: number, queueLength: number): number {
+  if (queueLength <= 0) return 0;
+  const clamped = ((Math.max(0, currentIndex) % queueLength) + queueLength) % queueLength;
+  return (clamped - 1 + queueLength) % queueLength;
+}
+
 /**
  * Circuit breaker for error auto-skipping: keep skipping unavailable tracks
  * until every item in the queue has failed consecutively.

@@ -1208,3 +1208,343 @@
   background-color: rgba(0, 245, 160, 0.18);
   color: var(--mint);
 }
+
+/* Cast & TV dialog */
+#mixtape-ui .mt-action-subtle {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.cast-dialog {
+  width: min(560px, calc(100% - 24px));
+}
+
+.cast-dialog-body {
+  display: grid;
+  gap: 20px;
+}
+
+.cast-dialog-section {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #121212;
+}
+
+.cast-dialog-section h3 {
+  font-size: 18px;
+  text-wrap: balance;
+}
+
+.cast-dialog-copy {
+  font-size: 13px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.78);
+  text-wrap: pretty;
+}
+
+.cast-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+#mixtape-ui .cast-dialog-secondary {
+  border: 1px solid var(--line);
+  background: #1a1a1a;
+  color: var(--text);
+  padding: 10px 16px;
+  min-height: 44px;
+}
+
+.cast-dialog-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.cast-dialog-form input {
+  flex: 1 1 160px;
+  font-family: var(--plex-mono, monospace);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  min-height: 44px;
+}
+
+/* Phone-as-TV-Remote (/app/party and /app/party/[code]) */
+#mixtape-ui.party-remote-shell {
+  min-height: 100dvh;
+  background: #0a0a0a;
+  color: #ffffff;
+  display: flex;
+  justify-content: center;
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+}
+
+.party-remote-card,
+.party-remote-app {
+  width: min(100%, 480px);
+  display: grid;
+  gap: 18px;
+  align-content: start;
+}
+
+.party-remote-card {
+  padding: 24px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: #141414;
+  margin-block: auto;
+}
+
+.party-remote-card h1,
+.party-remote-meta h1 {
+  font-size: clamp(1.5rem, 6vw, 2.1rem);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.party-remote-muted {
+  font-size: 14px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.76);
+  text-wrap: pretty;
+}
+
+.party-remote-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#mixtape-ui .party-remote-header .mt-brand {
+  font-size: 20px;
+  letter-spacing: -0.04em;
+}
+
+.party-remote-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #1a1a1a;
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.party-remote-pill-online {
+  border-color: var(--mint);
+  color: var(--mint);
+  background: rgba(0, 245, 160, 0.12);
+}
+
+.party-remote-code {
+  font-family: var(--plex-mono, monospace);
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-align: center;
+  padding: 14px;
+  border-radius: 10px;
+  background: #0a0a0a;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+  color: var(--mint);
+}
+
+.party-join-form {
+  display: grid;
+  gap: 12px;
+}
+
+.party-join-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+#mixtape-ui .party-join-form input {
+  font-family: var(--plex-mono, monospace);
+  font-size: 1.4rem;
+  letter-spacing: 0.16em;
+  text-align: center;
+  text-transform: uppercase;
+  min-height: 52px;
+}
+
+#mixtape-ui .party-remote-connect-btn {
+  width: 100%;
+  min-height: 50px;
+  font-weight: 700;
+}
+
+#mixtape-ui .party-remote-back-link {
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.74);
+  font-size: 13px;
+}
+
+.party-remote-now {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: #141414;
+}
+
+.party-remote-art {
+  width: 88px;
+  height: 88px;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.party-remote-meta {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.party-remote-artist {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.78);
+  text-wrap: pretty;
+}
+
+.party-remote-progress {
+  margin-top: 4px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.party-remote-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mint);
+}
+
+.party-remote-progress span {
+  display: inline-block;
+  margin-top: 6px;
+  font-family: var(--plex-mono, monospace);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.party-remote-transport {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr 1fr;
+  gap: 10px;
+}
+
+#mixtape-ui .party-remote-btn {
+  min-height: 56px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #1a1a1a;
+  color: #ffffff;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+#mixtape-ui .party-remote-btn-primary {
+  background: var(--mint);
+  color: #0a0a0a;
+  border-color: var(--mint);
+}
+
+.party-remote-utility {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+#mixtape-ui .party-remote-chip {
+  flex: 1 1 120px;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  background: #141414;
+  font-size: 13px;
+}
+
+.party-remote-queue {
+  display: grid;
+  gap: 8px;
+}
+
+.party-remote-tracklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+#mixtape-ui .party-remote-track button {
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #141414;
+}
+
+#mixtape-ui .party-remote-track-active button {
+  border-color: var(--mint);
+  background: rgba(0, 245, 160, 0.12);
+}
+
+.party-remote-track-num {
+  font-family: var(--plex-mono, monospace);
+  font-size: 12px;
+  color: var(--mint);
+}
+
+.party-remote-track-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.party-remote-track-copy strong {
+  font-size: 14px;
+  overflow-wrap: break-word;
+}
+
+.party-remote-track-copy small {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.party-remote-track-dur {
+  font-family: var(--plex-mono, monospace);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+@media (max-width: 360px) {
+  .party-remote-now {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+  .party-remote-art {
+    width: 64px;
+    height: 64px;
+  }
+}
+

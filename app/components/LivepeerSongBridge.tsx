@@ -10,12 +10,34 @@ type Props = {
   showControls?: boolean;
   onTimeUpdate?: (current: number, duration: number) => void;
   onPlayingChange?: (playing: boolean) => void;
+  onMediaElement?: (el: HTMLVideoElement | null) => void;
 };
 
-export default function LivepeerSongBridge({ playbackId, isPlaying, showControls = false, onTimeUpdate, onPlayingChange }: Props) {
+export default function LivepeerSongBridge({
+  playbackId,
+  isPlaying,
+  showControls = false,
+  onTimeUpdate,
+  onPlayingChange,
+  onMediaElement
+}: Props) {
   const shellRef = useRef<HTMLDivElement>(null);
   const hlsSrc = `https://livepeercdn.com/hls/${playbackId}/index.m3u8` as `${string}m3u8`;
   const livepeerSrc = { type: "hls", src: hlsSrc } as Src;
+
+  useEffect(() => {
+    const video = shellRef.current?.querySelector("video") ?? null;
+    if (video) {
+      video.setAttribute("x-webkit-airplay", "allow");
+      if ("disableRemotePlayback" in video) {
+        video.disableRemotePlayback = false;
+      }
+    }
+    onMediaElement?.(video);
+    return () => {
+      onMediaElement?.(null);
+    };
+  }, [onMediaElement, playbackId]);
 
   useEffect(() => {
     const video = shellRef.current?.querySelector("video");
@@ -47,7 +69,10 @@ export default function LivepeerSongBridge({ playbackId, isPlaying, showControls
   }, [onPlayingChange, onTimeUpdate, playbackId]);
 
   return (
-    <div className={showControls ? "song-livepeer-visible" : "song-livepeer-shell"} ref={shellRef}>
+    <div
+      className={showControls ? "song-livepeer-visible" : "song-livepeer-shell"}
+      ref={shellRef}
+    >
       <Root src={[livepeerSrc]}>
         <Container>
           <Video controls={showControls} playsInline />

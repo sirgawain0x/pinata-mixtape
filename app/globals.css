@@ -3508,3 +3508,317 @@ a:not(:where(#privy-dialog, #privy-dialog *)).mix-card:hover {
   flex: none;
   margin: 0;
 }
+
+/* Cassette skip buttons & Wake Lock toggle (shared across StationPlayer, PlaylistDetail, TV mode) */
+.cassette-skip-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.16));
+  background: var(--panel-2, #1a1a1a);
+  color: var(--text, #fff);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cassette-skip-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.mt-wake-btn-active {
+  border-color: var(--mint, #00f5a0) !important;
+  color: var(--mint, #00f5a0) !important;
+  background: rgba(0, 245, 160, 0.12) !important;
+}
+
+/* Public TV / Party Mode deck */
+.party-tv-shell {
+  background: #0a0a0a;
+  color: #ffffff;
+  min-height: 100dvh;
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+}
+
+.party-tv-shell:fullscreen {
+  overflow-y: auto;
+  padding: max(20px, env(safe-area-inset-top, 0px)) max(24px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(24px, env(safe-area-inset-left, 0px));
+}
+
+.party-tv-deck {
+  min-height: calc(100dvh - 32px);
+}
+
+.party-tv-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.party-tv-topbar-left,
+.party-tv-topbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.party-tv-topbar :is(a, button) {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.party-tv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #1a1a1a;
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.party-tv-badge-live {
+  border-color: #00f5a0;
+  color: #00f5a0;
+  background: rgba(0, 245, 160, 0.12);
+}
+
+.party-tv-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-height: 0;
+  border-radius: 12px;
+  background: #0a0a0a;
+}
+
+.party-tv-player-frame {
+  position: relative;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: clamp(240px, 48dvh, 640px);
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.party-tv-video {
+  width: 100%;
+  min-height: clamp(240px, 48dvh, 640px);
+}
+
+.party-tv-video .yt-player-shell,
+.party-tv-video iframe {
+  width: 100%;
+  height: 100%;
+  min-height: clamp(240px, 48dvh, 640px);
+  border: 0;
+  border-radius: 10px;
+}
+
+.party-tv-audio-stage {
+  position: relative;
+  width: 100%;
+  min-height: clamp(320px, 48dvh, 560px);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  background: #141414;
+}
+
+.party-tv-audio-art {
+  position: absolute;
+  inset: 0;
+  opacity: 0.42;
+  filter: blur(2px) saturate(1.1);
+}
+
+.party-tv-audio-deck {
+  position: relative;
+  z-index: 1;
+  width: min(100%, 540px);
+}
+
+.party-tv-autoplay-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 16px;
+  padding: 24px;
+  text-align: center;
+  border-radius: 12px;
+  background: rgba(10, 10, 10, 0.88);
+  backdrop-filter: blur(6px);
+}
+
+.party-tv-autoplay-btn {
+  min-height: 52px;
+  padding: 12px 24px;
+  border-radius: 10px;
+  border: 0;
+  background: #00f5a0;
+  color: #0a0a0a;
+  font-size: 1.05rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.party-tv-error {
+  position: relative;
+  z-index: 3;
+  align-self: center;
+}
+
+.party-tv-now-playing {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  border-radius: 12px;
+  background: rgba(26, 26, 26, 0.9);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.party-tv-now-playing h1 {
+  font-size: clamp(1.9rem, 4.2vw, 4rem);
+  line-height: 1.08;
+  text-wrap: balance;
+  overflow-wrap: break-word;
+}
+
+.party-tv-now-playing p {
+  font-size: clamp(1.05rem, 1.8vw, 1.5rem);
+  color: rgba(255, 255, 255, 0.82);
+  text-wrap: pretty;
+}
+
+.party-tv-progress {
+  position: relative;
+  margin-top: 14px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: visible;
+}
+
+.party-tv-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: #00f5a0;
+}
+
+.party-tv-progress span {
+  display: inline-block;
+  margin-top: 8px;
+  font-family: var(--plex-mono, monospace);
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.party-tv-shortcuts {
+  font-family: var(--plex-mono, monospace);
+  font-size: 0.76rem;
+}
+
+.party-tv-rail {
+  border-radius: 12px;
+  background: #141414;
+}
+
+.party-tv-rail h2 {
+  text-wrap: balance;
+}
+
+.party-tv-rail p {
+  text-wrap: pretty;
+}
+
+.party-tv-status-line {
+  margin-top: 10px;
+  font-size: 0.84rem;
+  color: #00f5a0;
+}
+
+.party-tv-status-warning {
+  color: #ffb454;
+  background: rgba(255, 180, 84, 0.12);
+  border: 1px solid rgba(255, 180, 84, 0.45);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.party-tv-code {
+  font-family: var(--plex-mono, monospace);
+  font-size: clamp(1.6rem, 2.4vw, 2.2rem);
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #00f5a0;
+  text-align: center;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #0a0a0a;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+}
+
+.party-tv-qr {
+  border: 0;
+  border-radius: 8px;
+  margin-inline: auto;
+}
+
+.party-tv-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.party-tv-queue-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: inherit;
+  min-height: 44px;
+  cursor: pointer;
+  padding: 10px 6px;
+  border-radius: 6px;
+}
+
+.party-tv-queue-btn:hover,
+.party-tv-queue-btn:focus-visible {
+  background: rgba(0, 245, 160, 0.1);
+}
+
+@media (min-width: 1920px) {
+  .party-tv-deck {
+    grid-template-columns: minmax(0, 2fr) minmax(380px, 0.65fr);
+    gap: 28px;
+  }
+}
+
+@media (pointer: coarse) {
+  .party-tv-topbar :is(a, button),
+  .party-tv-queue-btn,
+  .party-tv-qr-actions button,
+  .cassette-skip-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+

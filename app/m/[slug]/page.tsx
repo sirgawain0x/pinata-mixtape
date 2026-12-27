@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { getCurrentCreator } from "../../../lib/auth";
 import { canViewMix } from "../../../lib/mixtape-access";
@@ -9,7 +10,10 @@ import { getMixBySlug } from "../../../lib/mixtapes";
 
 export const dynamic = "force-dynamic";
 
-type PageProps = { params: Promise<{ slug: string }> };
+type PageProps = {
+  params: Promise<{ slug: string }>;
+  searchParams?: Promise<{ view?: string }>;
+};
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;
@@ -44,8 +48,14 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   };
 }
 
-export default async function PublicMixPage({ params }: PageProps) {
-  const { slug } = await params;
+export default async function PublicMixPage({ params, searchParams }: PageProps) {
+  const [{ slug }, query] = await Promise.all([
+    params,
+    searchParams ? searchParams : Promise.resolve(undefined)
+  ]);
+  if (query?.view === "tv" || query?.view === "broadcast") {
+    redirect(`/m/${encodeURIComponent(slug)}/tv`);
+  }
   const [mix, creator] = await Promise.all([getMixBySlug(slug), getCurrentCreator()]);
 
   if (!mix || !canViewMix(mix, creator?.id ?? null)) {
