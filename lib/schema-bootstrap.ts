@@ -329,6 +329,16 @@ const PARTY_SESSIONS_DDL = `
     FOREIGN KEY(mix_id) REFERENCES mixes(id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS idx_party_sessions_expires ON party_sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS party_commands (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_code TEXT NOT NULL,
+    command TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(session_code) REFERENCES party_sessions(code) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_party_commands_session_seq
+    ON party_commands(session_code, seq);
 `;
 
 export function bootstrapSqlite(database: SqliteDb): void {

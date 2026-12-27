@@ -3,6 +3,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MixMoment } from "../mixtape-app";
+import {
+  parseSavedTvPartySession,
+  resolvePartyPairingUrl,
+  shouldClosePairingAfterSync,
+  type SavedTvPartySession
+} from "../../lib/party-code";
 import { useCastOutput } from "../hooks/useCastOutput";
 import { useMixPlayback, type MixTrackFields } from "../hooks/useMixPlayback";
 import { useWakeLock } from "../hooks/useWakeLock";
@@ -29,19 +35,17 @@ export type PartyTvMix = {
   tracks: PartyTvTrack[];
 };
 
-type SavedTvPartySession = {
-  code: string;
-  formattedCode: string;
-  tvSecret: string;
-  remoteToken: string;
-  pairingOpenUntil: number;
-  expiresAt: number;
+type PartyQueuedCommand = {
+  seq: number;
+  command: string;
+  payload: Record<string, unknown>;
 };
 
 type PartyTvSyncResponse = {
   commandSeq: number;
   lastCommand: string;
   lastCommandPayload: Record<string, unknown>;
+  commands?: PartyQueuedCommand[];
   remoteConnected: boolean;
   pairingOpenUntil: number;
   expiresAt: number;
@@ -114,6 +118,12 @@ export default function PartyTvDeck({
   const prevRemoteConnectedRef = useRef(false);
   const lastAppliedSeqRef = useRef<number | null>(null);
   const syncInFlightRef = useRef(false);
+  const sessionEpochRef = useRef(0);
+  const pairingEpochRef = useRef(0);
+  const activeSessionRef = useRef<SavedTvPartySession | null>(null);
+  const pairingOpenRef = useRef(false);
+  activeSessionRef.current = partySession;
+  pairingOpenRef.current = pairingOpen;
 
   const playbackRef = useRef(mixPlayback);
   playbackRef.current = mixPlayback;
@@ -127,21 +137,49 @@ export default function PartyTvDeck({
     }
   }, []);
 
-  // Load any saved TV party session for this mix from sessionStorage.
+  // Load any saved TV party session strictly matching mix.id and reset all state on mix change.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const raw = sessionStorage.getItem(storageKeyForMix(mix.id));
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as SavedTvPartySession;
-      if (parsed?.code && parsed?.tvSecret && parsed.expiresAt > Date.now()) {
-        setPartySession(parsed);
-      } else {
-        sessionStorage.removeItem(storageKeyForMix(mix.id));
+    sessionEpochRef.current += 1;
+    pairingEpochRef.current += 1;
+    setPairingOpen(false);
+    pairingOpenRef.current = false;
+    setPairingBusy(false);
+    setPairingNotice("");
+    setRemoteConnected(false);
+    prevRemoteConnectedRef.current = false;
+    lastAppliedSeqRef.current = null;
+    syncInFlightRef.current = false;
+
+    let nextSession: SavedTvPartySession | null = null;
+    if (typeof window !== "undefined") {
+      try {
+        const key = storageKeyForMix(mix.id);
+        const raw = sessionStorage.getItem(key);
+        nextSession = parseSavedTvPartySession(raw, mix.id);
+        if (raw && !nextSession) {
+          sessionStorage.removeItem(key);
+        }
+      } catch {
+        nextSession = null;
       }
-    } catch {
-      // Ignore storage access errors.
     }
+    activeSessionRef.current = nextSession;
+    setPartySession(nextSession);
+
+    return () => {
+      const closingSession = activeSessionRef.current;
+      if (closingSession && pairingOpenRef.current) {
+        void fetch(`/app/api/party/${encodeURIComponent(closingSession.code)}`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Party-Tv-Secret": closingSession.tvSecret
+          },
+          body: JSON.stringify({ action: "close_pairing" }),
+          keepalive: true
+        }).catch(() => {});
+      }
+    };
   }, [mix.id]);
 
   // Auto-enable Wake Lock once playback starts unless the user manually toggled it off.
@@ -245,6 +283,7 @@ export default function PartyTvDeck({
 
   const persistSession = useCallback(
     (next: SavedTvPartySession | null) => {
+      activeSessionRef.current = next;
       setPartySession(next);
       try {
         if (next) {
@@ -259,30 +298,67 @@ export default function PartyTvDeck({
     [mix.id]
   );
 
+  const closePairing = useCallback(async () => {
+    const epoch = sessionEpochRef.current;
+    pairingEpochRef.current += 1;
+    pairingOpenRef.current = false;
+    setPairingOpen(false);
+    setPairingNotice("");
+
+    const current = activeSessionRef.current;
+    if (!current || current.expiresAt <= Date.now()) return;
+
+    const closedSession: SavedTvPartySession = { ...current, pairingOpenUntil: 0 };
+    persistSession(closedSession);
+    try {
+      const res = await fetch(`/app/api/party/${encodeURIComponent(current.code)}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Party-Tv-Secret": current.tvSecret
+        },
+        body: JSON.stringify({ action: "close_pairing" }),
+        keepalive: true
+      });
+      if (sessionEpochRef.current !== epoch) return;
+      if (res.status === 404 || res.status === 401) {
+        persistSession(null);
+        setRemoteConnected(false);
+      }
+    } catch {
+      // Keep UI closed; pairing window will also expire server-side.
+    }
+  }, [persistSession]);
+
   const openOrCreatePairing = useCallback(async () => {
-    if (pairingOpen) {
-      setPairingOpen(false);
+    if (pairingOpenRef.current) {
+      await closePairing();
       return;
     }
 
+    const epoch = sessionEpochRef.current;
+    const pairingEpoch = ++pairingEpochRef.current;
     setPairingBusy(true);
     setPairingNotice("");
     try {
-      if (partySession && partySession.expiresAt > Date.now()) {
-        const res = await fetch(`/app/api/party/${encodeURIComponent(partySession.code)}`, {
+      const existing = activeSessionRef.current;
+      if (existing && existing.mixId === mix.id && existing.expiresAt > Date.now()) {
+        const res = await fetch(`/app/api/party/${encodeURIComponent(existing.code)}`, {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            "X-Party-Tv-Secret": partySession.tvSecret
+            "X-Party-Tv-Secret": existing.tvSecret
           },
           body: JSON.stringify({ action: "reopen_pairing" })
         });
+        if (sessionEpochRef.current !== epoch || pairingEpochRef.current !== pairingEpoch) return;
         if (res.ok) {
           const data = (await res.json()) as { pairingOpenUntil?: number };
           persistSession({
-            ...partySession,
+            ...existing,
             pairingOpenUntil: data.pairingOpenUntil ?? Date.now() + 5 * 60 * 1000
           });
+          pairingOpenRef.current = true;
           setPairingOpen(true);
           return;
         }
@@ -296,45 +372,62 @@ export default function PartyTvDeck({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mixId: mix.id })
       });
-      const created = (await createRes.json().catch(() => ({}))) as SavedTvPartySession & {
+      const created = (await createRes.json().catch(() => ({}))) as Partial<SavedTvPartySession> & {
         error?: string;
       };
-      if (!createRes.ok || !created.code || !created.tvSecret) {
+      if (sessionEpochRef.current !== epoch || pairingEpochRef.current !== pairingEpoch) return;
+      if (!createRes.ok || !created.code || !created.tvSecret || !created.expiresAt) {
         setPairingNotice(created.error || "Could not start phone pairing right now.");
         return;
       }
       lastAppliedSeqRef.current = 0;
-      persistSession(created);
+      persistSession({
+        mixId: mix.id,
+        code: created.code,
+        formattedCode: created.formattedCode || created.code,
+        tvSecret: created.tvSecret,
+        pairingOpenUntil: created.pairingOpenUntil ?? Date.now() + 5 * 60 * 1000,
+        expiresAt: created.expiresAt
+      });
+      pairingOpenRef.current = true;
       setPairingOpen(true);
     } catch {
-      setPairingNotice("Network error while creating a TV pairing code.");
+      if (sessionEpochRef.current === epoch && pairingEpochRef.current === pairingEpoch) {
+        setPairingNotice("Network error while creating a TV pairing code.");
+      }
     } finally {
-      setPairingBusy(false);
+      if (sessionEpochRef.current === epoch) {
+        setPairingBusy(false);
+      }
     }
-  }, [mix.id, pairingOpen, partySession, persistSession]);
+  }, [closePairing, mix.id, persistSession]);
 
   const disconnectRemotes = useCallback(async () => {
-    if (!partySession) return;
+    const current = activeSessionRef.current;
+    if (!current) return;
+    const epoch = sessionEpochRef.current;
+    pairingEpochRef.current += 1;
     setPairingBusy(true);
     setPairingNotice("");
     try {
-      const res = await fetch(`/app/api/party/${encodeURIComponent(partySession.code)}`, {
+      const res = await fetch(`/app/api/party/${encodeURIComponent(current.code)}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          "X-Party-Tv-Secret": partySession.tvSecret
+          "X-Party-Tv-Secret": current.tvSecret
         },
         body: JSON.stringify({ action: "revoke_remotes" })
       });
       const data = (await res.json().catch(() => ({}))) as {
-        remoteToken?: string;
         pairingOpenUntil?: number;
         error?: string;
       };
+      if (sessionEpochRef.current !== epoch) return;
       if (!res.ok) {
-        if (res.status === 404) {
+        if (res.status === 404 || res.status === 401) {
           persistSession(null);
           setRemoteConnected(false);
+          pairingOpenRef.current = false;
           setPairingOpen(false);
         } else {
           setPairingNotice(data.error || "Could not disconnect remotes.");
@@ -343,18 +436,23 @@ export default function PartyTvDeck({
       }
       setRemoteConnected(false);
       prevRemoteConnectedRef.current = false;
+      pairingOpenRef.current = false;
+      setPairingOpen(false);
       persistSession({
-        ...partySession,
-        remoteToken: data.remoteToken ?? partySession.remoteToken,
+        ...current,
         pairingOpenUntil: data.pairingOpenUntil ?? 0
       });
       setPairingNotice("Disconnected paired remotes.");
     } catch {
-      setPairingNotice("Could not reach server to disconnect remotes.");
+      if (sessionEpochRef.current === epoch) {
+        setPairingNotice("Could not reach server to disconnect remotes.");
+      }
     } finally {
-      setPairingBusy(false);
+      if (sessionEpochRef.current === epoch) {
+        setPairingBusy(false);
+      }
     }
-  }, [partySession, persistSession]);
+  }, [persistSession]);
 
   const applyRemoteCommand = useCallback((command: string, payload: Record<string, unknown>) => {
     const p = playbackRef.current;
@@ -394,20 +492,25 @@ export default function PartyTvDeck({
   }, []);
 
   const sendTvSync = useCallback(async () => {
-    if (!partySession || syncInFlightRef.current) return;
+    const current = activeSessionRef.current;
+    if (!current || current.mixId !== mix.id || syncInFlightRef.current) return;
     if (typeof document !== "undefined" && document.hidden) return;
+    const epoch = sessionEpochRef.current;
+    const pairingEpoch = pairingEpochRef.current;
     syncInFlightRef.current = true;
     try {
       const p = playbackRef.current;
       const response = await fetch(
-        `/app/api/party/${encodeURIComponent(partySession.code)}/tv-sync`,
+        `/app/api/party/${encodeURIComponent(current.code)}/tv-sync`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Party-Tv-Secret": partySession.tvSecret
+            "X-Party-Tv-Secret": current.tvSecret
           },
           body: JSON.stringify({
+            mixId: mix.id,
+            afterSeq: lastAppliedSeqRef.current ?? undefined,
             trackIndex: Math.max(0, p.currentTrackIndex),
             isPlaying: p.isPlaying,
             positionSeconds: Math.max(0, p.currentTime),
@@ -416,21 +519,38 @@ export default function PartyTvDeck({
           })
         }
       );
+      if (sessionEpochRef.current !== epoch) return;
       if (response.status === 404 || response.status === 401) {
         persistSession(null);
         setRemoteConnected(false);
+        pairingOpenRef.current = false;
         setPairingOpen(false);
         return;
       }
       if (!response.ok) return;
       const data = (await response.json()) as PartyTvSyncResponse;
+      if (sessionEpochRef.current !== epoch) return;
 
       if (lastAppliedSeqRef.current === null) {
         lastAppliedSeqRef.current = data.commandSeq;
-      } else if (data.commandSeq > lastAppliedSeqRef.current) {
-        lastAppliedSeqRef.current = data.commandSeq;
-        if (data.lastCommand) {
-          applyRemoteCommand(data.lastCommand, data.lastCommandPayload ?? {});
+      } else {
+        for (const entry of data.commands ?? []) {
+          if (entry.seq > lastAppliedSeqRef.current) {
+            lastAppliedSeqRef.current = entry.seq;
+            if (entry.command) {
+              applyRemoteCommand(entry.command, entry.payload ?? {});
+            }
+          }
+        }
+      }
+
+      if (pairingEpochRef.current === pairingEpoch) {
+        if (current.pairingOpenUntil !== data.pairingOpenUntil) {
+          persistSession({ ...current, pairingOpenUntil: data.pairingOpenUntil });
+        }
+        if (shouldClosePairingAfterSync(pairingOpenRef.current, data.pairingOpenUntil)) {
+          pairingOpenRef.current = false;
+          setPairingOpen(false);
         }
       }
 
@@ -438,29 +558,35 @@ export default function PartyTvDeck({
       prevRemoteConnectedRef.current = data.remoteConnected;
       setRemoteConnected(data.remoteConnected);
       // Automatically return to Guest Mix QR once a phone connects so guests don't hijack the remote.
-      if (!wasConnected && data.remoteConnected) {
+      if (!wasConnected && data.remoteConnected && pairingEpochRef.current === pairingEpoch) {
+        pairingOpenRef.current = false;
         setPairingOpen(false);
         setPairingNotice("Phone remote connected.");
       }
     } catch {
       // Ignore transient network errors.
     } finally {
-      syncInFlightRef.current = false;
+      if (sessionEpochRef.current === epoch) {
+        syncInFlightRef.current = false;
+      }
     }
-  }, [applyRemoteCommand, partySession, persistSession]);
+  }, [applyRemoteCommand, mix.id, persistSession]);
+
+  const activeSessionCode = partySession?.code ?? "";
+  const activeSessionSecret = partySession?.tvSecret ?? "";
 
   useEffect(() => {
-    if (!partySession) return;
+    if (!activeSessionCode || !activeSessionSecret) return;
     void sendTvSync();
     const interval = window.setInterval(() => void sendTvSync(), 2000);
     return () => window.clearInterval(interval);
-  }, [partySession, sendTvSync]);
+  }, [activeSessionCode, activeSessionSecret, sendTvSync]);
 
   // Immediately push state when track or play status changes.
   useEffect(() => {
-    if (!partySession) return;
+    if (!activeSessionCode || !activeSessionSecret) return;
     void sendTvSync();
-  }, [mixPlayback.currentTrackIndex, mixPlayback.isPlaying, partySession, sendTvSync]);
+  }, [activeSessionCode, activeSessionSecret, mixPlayback.currentTrackIndex, mixPlayback.isPlaying, sendTvSync]);
 
   const activeTrack: PartyTvTrack | null =
     mix.tracks[mixPlayback.currentTrackIndex] ??
@@ -483,8 +609,7 @@ export default function PartyTvDeck({
 
   const pairingUrl = useMemo(() => {
     if (!partySession) return "";
-    const path = `/app/party/${partySession.code}#t=${encodeURIComponent(partySession.remoteToken)}`;
-    return origin ? `${origin}${path}` : path;
+    return resolvePartyPairingUrl(partySession.code, origin);
   }, [origin, partySession]);
 
   const isAutoplayBlocked = Boolean(
@@ -724,7 +849,7 @@ export default function PartyTvDeck({
                 <div className="party-tv-qr-actions">
                   <button
                     className="secondary-button"
-                    onClick={() => setPairingOpen(false)}
+                    onClick={() => void closePairing()}
                     type="button"
                   >
                     Show guest QR

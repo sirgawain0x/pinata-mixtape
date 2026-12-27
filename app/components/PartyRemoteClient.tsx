@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { formatPartyCode, normalizePartyCode, type PartyPublicState } from "../../lib/party-code";
 import type { SongPlaybackFields } from "../../lib/song-playback";
 import { isTrackHiddenFromPublicPlayback } from "../../lib/track-playback-policy";
@@ -45,6 +45,8 @@ export default function PartyRemoteClient({ code }: Props) {
 
   const [token, setToken] = useState<string>("");
   const [initialized, setInitialized] = useState(false);
+  const [autoClaimPending, setAutoClaimPending] = useState(false);
+  const autoClaimAttemptedRef = useRef(false);
   const [mix, setMix] = useState<RemoteMix | null>(null);
   const [state, setState] = useState<PartyPublicState | null>(null);
   const [loading, setLoading] = useState(false);
@@ -52,38 +54,31 @@ export default function PartyRemoteClient({ code }: Props) {
   const [commandBusy, setCommandBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
 
-  // Extract QR hash fragment token (#t=...) once, persist in sessionStorage, and scrub URL hash.
+  // Detect QR #pair fragment, scrub hash immediately, and restore any existing remote token.
   useEffect(() => {
     if (typeof window === "undefined" || !normalized) {
       setInitialized(true);
       return;
     }
 
-    let foundToken = "";
     const rawHash = window.location.hash;
-    if (rawHash && rawHash.includes("t=")) {
-      const params = new URLSearchParams(rawHash.slice(1));
-      const hashToken = params.get("t")?.trim() ?? "";
-      if (hashToken) {
-        foundToken = hashToken;
-        try {
-          sessionStorage.setItem(tokenStorageKey(normalized), hashToken);
-        } catch {
-          // Ignore storage failures.
-        }
-        window.history.replaceState(null, "", window.location.pathname + window.location.search);
-      }
+    const isPairQr =
+      rawHash === "#pair" || (rawHash.startsWith("#") && new URLSearchParams(rawHash.slice(1)).has("pair"));
+    if (rawHash) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
     }
 
-    if (!foundToken) {
-      try {
-        foundToken = sessionStorage.getItem(tokenStorageKey(normalized)) ?? "";
-      } catch {
-        foundToken = "";
-      }
+    let foundToken = "";
+    try {
+      foundToken = sessionStorage.getItem(tokenStorageKey(normalized)) ?? "";
+    } catch {
+      foundToken = "";
     }
 
     setToken(foundToken);
+    if (!foundToken && isPairQr) {
+      setAutoClaimPending(true);
+    }
     setInitialized(true);
   }, [normalized]);
 
@@ -170,6 +165,13 @@ export default function PartyRemoteClient({ code }: Props) {
       setLoading(false);
     }
   }, [normalized]);
+
+  useEffect(() => {
+    if (!initialized || !autoClaimPending || token || autoClaimAttemptedRef.current) return;
+    autoClaimAttemptedRef.current = true;
+    setAutoClaimPending(false);
+    void claimPairing();
+  }, [autoClaimPending, claimPairing, initialized, token]);
 
   const sendCommand = useCallback(
     async (

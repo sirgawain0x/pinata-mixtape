@@ -5,6 +5,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { getSqliteDatabase } from "../lib/db";
 import {
+  parseSavedTvPartySession,
+  resolvePartyPairingUrl,
+  shouldClosePairingAfterSync
+} from "../lib/party-code";
+import {
   authorizePartyRemote,
   authorizePartyTv,
   claimPartyRemote,
@@ -26,11 +31,11 @@ import {
   verifyPartySecretHash
 } from "../lib/party-sessions";
 import { POST as createPartyRoute } from "../app/api/party/route";
-import { GET as getPartyRoute } from "../app/api/party/[code]/route";
+import { GET as getPartyRoute, PATCH as patchPartyRoute } from "../app/api/party/[code]/route";
 import { POST as claimPartyRoute } from "../app/api/party/[code]/claim/route";
 import { POST as commandPartyRoute } from "../app/api/party/[code]/command/route";
 import { POST as tvSyncPartyRoute } from "../app/api/party/[code]/tv-sync/route";
-import { sqlRun } from "../lib/sql-bridge";
+import { sqlAll, sqlRun } from "../lib/sql-bridge";
 
 test("normalizePartyCode and formatPartyCode validate and format unambiguous codes", () => {
   assert.equal(normalizePartyCode("abc-def"), "ABCDEF");
@@ -59,15 +64,49 @@ test("Zod schemas reject invalid party payloads", () => {
   assert.equal(partyCommandSchema.safeParse({ command: "seek" }).success, false);
   assert.equal(partyCommandSchema.safeParse({ command: "seek", positionSeconds: 45 }).success, true);
   assert.equal(
-    partyTvSyncSchema.safeParse({ trackIndex: 0, isPlaying: true, positionSeconds: 12 }).success,
+    partyTvSyncSchema.safeParse({ trackIndex: 0, isPlaying: true, positionSeconds: 12, afterSeq: 0, mixId: 42 }).success,
     true
   );
   assert.equal(partyTvSyncSchema.safeParse({ trackIndex: -1, isPlaying: true }).success, false);
+  assert.equal(partyTvSyncSchema.safeParse({ trackIndex: 0, isPlaying: true, afterSeq: -1 }).success, false);
   assert.equal(partyManageSchema.safeParse({ action: "revoke_remotes" }).success, true);
   assert.equal(partyManageSchema.safeParse({ action: "delete_all" }).success, false);
 });
 
-test("party session DB lifecycle: create, claim, command, sync, manage, expire", async (t) => {
+test("party-code helpers keep QR URLs secret-free, close expired pairing, and isolate saved sessions by mixId", () => {
+  assert.equal(
+    resolvePartyPairingUrl("abc-def", "https://mixtape.creativeplatform.xyz/"),
+    "https://mixtape.creativeplatform.xyz/app/party/ABCDEF#pair"
+  );
+  assert.equal(resolvePartyPairingUrl("bad", "https://mixtape.creativeplatform.xyz"), "");
+
+  const now = 1_700_000_000_000;
+  assert.equal(shouldClosePairingAfterSync(true, 0, now), true);
+  assert.equal(shouldClosePairingAfterSync(true, now - 1, now), true);
+  assert.equal(shouldClosePairingAfterSync(true, now + 5000, now), false);
+  assert.equal(shouldClosePairingAfterSync(false, 0, now), false);
+
+  const validRaw = JSON.stringify({
+    mixId: 42,
+    code: "abcdef",
+    formattedCode: "ABC-DEF",
+    tvSecret: "tv-secret",
+    pairingOpenUntil: now + 60_000,
+    expiresAt: now + 600_000
+  });
+  const parsed = parseSavedTvPartySession(validRaw, 42, now);
+  assert.ok(parsed);
+  assert.equal(parsed.code, "ABCDEF");
+  assert.equal(parsed.mixId, 42);
+
+  // Mix mismatch, null, malformed, and expired sessions are rejected.
+  assert.equal(parseSavedTvPartySession(validRaw, 99, now), null);
+  assert.equal(parseSavedTvPartySession(null, 42, now), null);
+  assert.equal(parseSavedTvPartySession("{bad json", 42, now), null);
+  assert.equal(parseSavedTvPartySession(validRaw, 42, now + 600_001), null);
+});
+
+test("party session DB lifecycle and PR #92 regression fixes", async (t) => {
   delete process.env.TURSO_DATABASE_URL;
   delete process.env.TURSO_AUTH_TOKEN;
   delete process.env.VERCEL;
@@ -80,22 +119,22 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
     await rm(directory, { recursive: true, force: true });
   });
 
-  await sqlRun(`INSERT INTO mixes (id, title, is_public) VALUES (42, 'Party Mix', 1), (43, 'Secret Mix', 0)`);
+  await sqlRun(`INSERT INTO mixes (id, title, is_public) VALUES (42, 'Party Mix', 1), (43, 'Other Mix', 1)`);
 
   const baseNow = 1_700_000_000_000;
   const created = await createPartySession(42, baseNow);
   assert.equal(created.code.length, 6);
   assert.equal(created.formattedCode, formatPartyCode(created.code));
+  assert.equal(created.mixId, 42);
   assert.ok(created.tvSecret.length > 20);
-  assert.ok(created.remoteToken.length > 20);
+  assert.equal("remoteToken" in created, false);
   assert.equal(created.pairingOpenUntil, baseNow + PARTY_PAIRING_WINDOW_MS);
 
   const loaded = await getPartySession(created.code, baseNow + 1000);
   assert.ok(loaded);
   assert.equal(authorizePartyTv(loaded, created.tvSecret), true);
   assert.equal(authorizePartyTv(loaded, "bad-secret"), false);
-  assert.equal(authorizePartyRemote(loaded, created.remoteToken), true);
-  assert.equal(authorizePartyRemote(loaded, "bad-token"), false);
+  assert.equal(loaded.remoteTokenHashes.length, 0);
   assert.equal(toPartyPublicState(loaded, baseNow + 1000).remoteConnected, false);
 
   // touchPartyRemote flips remoteConnected to true immediately.
@@ -104,17 +143,37 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   assert.ok(touched);
   assert.equal(toPartyPublicState(touched, baseNow + 1600).remoteConnected, true);
 
-  // Claim succeeds once and closes pairing window.
-  const claimed = await claimPartyRemote(created.code, baseNow + 2000);
-  assert.equal(claimed.status, "ok");
+  // Finding 1: concurrent claims allow strictly ONE winner.
+  const raceResults = await Promise.all([
+    claimPartyRemote(created.code, baseNow + 2000),
+    claimPartyRemote(created.code, baseNow + 2000),
+    claimPartyRemote(created.code, baseNow + 2000)
+  ]);
+  const winners = raceResults.filter((r) => r.status === "ok");
+  const losers = raceResults.filter((r) => r.status === "pairing_closed");
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 2);
+  const claimed = winners[0]!;
   assert.equal(claimed.mixId, 42);
-  assert.ok(claimed.remoteToken);
   assert.equal(claimed.state.pairingOpenUntil, 0);
 
+  const postClaim = await getPartySession(created.code, baseNow + 2100);
+  assert.ok(postClaim);
+  assert.equal(postClaim.remoteTokenHashes.length, 1);
+  assert.equal(authorizePartyRemote(postClaim, claimed.remoteToken), true);
+
+  // Second claim while closed is rejected.
   const secondClaim = await claimPartyRemote(created.code, baseNow + 2500);
   assert.equal(secondClaim.status, "pairing_closed");
 
-  // Ping updates heartbeat without bumping commandSeq.
+  // Finding 2: closing pairing prevents subsequent claims immediately.
+  const reopen = await managePartySession(created.code, created.tvSecret, "reopen_pairing", baseNow + 2600);
+  assert.equal(reopen.status, "ok");
+  const closed = await managePartySession(created.code, created.tvSecret, "close_pairing", baseNow + 2700);
+  assert.deepEqual(closed, { status: "ok", pairingOpenUntil: 0 });
+  assert.equal((await claimPartyRemote(created.code, baseNow + 2800)).status, "pairing_closed");
+
+  // Ping updates heartbeat without queueing a command or bumping commandSeq.
   const ping = await sendPartyCommand(created.code, claimed.remoteToken, { command: "ping" }, baseNow + 3000);
   assert.equal(ping.status, "ok");
   assert.equal(ping.state.commandSeq, 0);
@@ -124,55 +183,97 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   const badCmd = await sendPartyCommand(created.code, "wrong-token", { command: "next" }, baseNow + 3100);
   assert.equal(badCmd.status, "unauthorized");
 
-  // Valid command bumps commandSeq.
-  const cmd = await sendPartyCommand(
+  // Finding 3: rapid commands between TV polls are ALL preserved in order and pruned on ack.
+  const cmd1 = await sendPartyCommand(created.code, claimed.remoteToken, { command: "next" }, baseNow + 3200);
+  const cmd2 = await sendPartyCommand(created.code, claimed.remoteToken, { command: "next" }, baseNow + 3210);
+  const cmd3 = await sendPartyCommand(
     created.code,
     claimed.remoteToken,
-    { command: "select_track", trackIndex: 3 },
-    baseNow + 3200
+    { command: "select_track", trackIndex: 4 },
+    baseNow + 3220
   );
-  assert.equal(cmd.status, "ok");
-  assert.equal(cmd.state.commandSeq, 1);
-  assert.equal(cmd.state.lastCommand, "select_track");
-  assert.deepEqual(cmd.state.lastCommandPayload, { trackIndex: 3 });
+  assert.equal(cmd1.status, "ok");
+  assert.equal(cmd2.status, "ok");
+  assert.equal(cmd3.status, "ok");
+  assert.equal(cmd3.state.lastCommand, "select_track");
+  assert.deepEqual(cmd3.state.lastCommandPayload, { trackIndex: 4 });
 
-  // TV sync returns commandSeq and updates playback telemetry.
+  // Initial sync without afterSeq does NOT replay stale commands.
+  const initialSync = await syncPartyTv(
+    created.code,
+    created.tvSecret,
+    { mixId: 42, trackIndex: 0, isPlaying: false, positionSeconds: 0, durationSeconds: 100, sourceKind: "pinata" },
+    baseNow + 3250
+  );
+  assert.equal(initialSync.status, "ok");
+  assert.deepEqual(initialSync.commands, []);
+  assert.equal(initialSync.commandSeq, cmd3.state.commandSeq);
+
+  // Finding 4: sync with mismatched mixId is rejected as unauthorized.
+  const wrongMixSync = await syncPartyTv(
+    created.code,
+    created.tvSecret,
+    { mixId: 43, trackIndex: 0, isPlaying: true, positionSeconds: 1, durationSeconds: 100, sourceKind: "pinata", afterSeq: 0 },
+    baseNow + 3260
+  );
+  assert.equal(wrongMixSync.status, "unauthorized");
+
+  // Wrong TV secret is rejected.
   const badSync = await syncPartyTv(
     created.code,
     "wrong-tv-secret",
-    { trackIndex: 3, isPlaying: true, positionSeconds: 10, durationSeconds: 200, sourceKind: "pinata" },
+    { mixId: 42, trackIndex: 3, isPlaying: true, positionSeconds: 10, durationSeconds: 200, sourceKind: "pinata", afterSeq: 0 },
     baseNow + 3300
   );
   assert.equal(badSync.status, "unauthorized");
 
+  // Polling with afterSeq: 0 drains all 3 queued commands in strict ascending seq order.
   const sync = await syncPartyTv(
     created.code,
     created.tvSecret,
-    { trackIndex: 3, isPlaying: true, positionSeconds: 10, durationSeconds: 200, sourceKind: "pinata" },
+    { mixId: 42, trackIndex: 3, isPlaying: true, positionSeconds: 10, durationSeconds: 200, sourceKind: "pinata", afterSeq: 0 },
     baseNow + 3300
   );
   assert.equal(sync.status, "ok");
-  assert.equal(sync.commandSeq, 1);
-  assert.equal(sync.lastCommand, "select_track");
+  assert.equal(sync.commands.length, 3);
+  assert.deepEqual(
+    sync.commands.map((c) => [c.command, c.payload]),
+    [
+      ["next", {}],
+      ["next", {}],
+      ["select_track", { trackIndex: 4 }]
+    ]
+  );
+  assert.ok(sync.commands[0]!.seq < sync.commands[1]!.seq);
+  assert.ok(sync.commands[1]!.seq < sync.commands[2]!.seq);
+  assert.equal(sync.commandSeq, sync.commands[2]!.seq);
   assert.equal(sync.remoteConnected, true);
 
-  // Reopen pairing allows a new claim.
-  const reopen = await managePartySession(created.code, created.tvSecret, "reopen_pairing", baseNow + 4000);
-  assert.equal(reopen.status, "ok");
-  const thirdClaim = await claimPartyRemote(created.code, baseNow + 4100);
-  assert.equal(thirdClaim.status, "ok");
-
-  // Revoking remotes invalidates old tokens and returns a fresh QR remoteToken.
-  const revoke = await managePartySession(created.code, created.tvSecret, "revoke_remotes", baseNow + 5000);
-  assert.equal(revoke.status, "ok");
-  assert.ok("remoteToken" in revoke && revoke.remoteToken);
-  const afterRevoke = await sendPartyCommand(
+  // Acknowledging last seq prunes all delivered commands from party_commands.
+  const ackSync = await syncPartyTv(
     created.code,
-    claimed.remoteToken,
-    { command: "pause" },
-    baseNow + 5100
+    created.tvSecret,
+    { mixId: 42, trackIndex: 4, isPlaying: true, positionSeconds: 12, durationSeconds: 200, sourceKind: "pinata", afterSeq: sync.commandSeq },
+    baseNow + 3400
   );
-  assert.equal(afterRevoke.status, "unauthorized");
+  assert.equal(ackSync.status, "ok");
+  assert.deepEqual(ackSync.commands, []);
+  const remaining = await sqlAll<{ seq: number }>(
+    `SELECT seq FROM party_commands WHERE session_code = ?`,
+    [created.code]
+  );
+  assert.equal(remaining.length, 0);
+
+  // Revoking remotes clears all token hashes and closes pairing.
+  const revoke = await managePartySession(created.code, created.tvSecret, "revoke_remotes", baseNow + 5000);
+  assert.deepEqual(revoke, { status: "ok", pairingOpenUntil: 0, revoked: true });
+  const afterRevokeSession = await getPartySession(created.code, baseNow + 5050);
+  assert.ok(afterRevokeSession);
+  assert.equal(afterRevokeSession.remoteTokenHashes.length, 0);
+  assert.equal(
+    (await sendPartyCommand(created.code, claimed.remoteToken, { command: "pause" }, baseNow + 5100)).status,
+    "unauthorized"
+  );
 
   // Expiration removes the session.
   const expired = await getPartySession(created.code, baseNow + PARTY_SESSION_TTL_MS + 1);
@@ -184,7 +285,7 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   assert.equal(ended.status, "ok");
   assert.equal(await getPartySession(created2.code, baseNow + 6200), null);
 
-  // Route handler integration assertions (Cache-Control: no-store, auth checks, heartbeat)
+  // Route handler integration assertions (Cache-Control: no-store, auth checks, close_pairing, command queue, mix isolation)
   const createRes = await createPartyRoute(
     new Request("http://localhost/app/api/party", {
       method: "POST",
@@ -196,9 +297,11 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   assert.equal(createRes.headers.get("cache-control"), "no-store");
   const routeSession = (await createRes.json()) as {
     code: string;
+    mixId: number;
     tvSecret: string;
-    remoteToken: string;
   };
+  assert.equal(routeSession.mixId, 42);
+  assert.equal("remoteToken" in routeSession, false);
   const paramsCtx = { params: Promise.resolve({ code: routeSession.code }) };
 
   // Unauthorized GET, command, and tv-sync return 401.
@@ -229,11 +332,40 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   );
   assert.equal(unauthSync.status, 401);
 
-  // Claim succeeds once (200), second claim returns 403.
-  const claimRes1 = await claimPartyRoute(
+  // PATCH close_pairing blocks claiming via HTTP with 403.
+  const closeRes = await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "close_pairing" })
+    }),
+    paramsCtx
+  );
+  assert.equal(closeRes.status, 200);
+  const blockedClaim = await claimPartyRoute(
     new Request(`http://localhost/app/api/party/${routeSession.code}/claim`, {
       method: "POST",
       headers: { "x-forwarded-for": "10.0.0.4" }
+    }),
+    paramsCtx
+  );
+  assert.equal(blockedClaim.status, 403);
+
+  // Reopen, claim once (200), second claim returns 403.
+  const reopenRes = await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "reopen_pairing" })
+    }),
+    paramsCtx
+  );
+  assert.equal(reopenRes.status, 200);
+
+  const claimRes1 = await claimPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/claim`, {
+      method: "POST",
+      headers: { "x-forwarded-for": "10.0.0.5" }
     }),
     paramsCtx
   );
@@ -244,7 +376,7 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   const claimRes2 = await claimPartyRoute(
     new Request(`http://localhost/app/api/party/${routeSession.code}/claim`, {
       method: "POST",
-      headers: { "x-forwarded-for": "10.0.0.5" }
+      headers: { "x-forwarded-for": "10.0.0.6" }
     }),
     paramsCtx
   );
@@ -262,21 +394,47 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
   const remoteGetBody = (await remoteGet.json()) as { state: { remoteConnected: boolean } };
   assert.equal(remoteGetBody.state.remoteConnected, true);
 
-  // Command + tv-sync round-trip increments commandSeq.
-  const cmdRes = await commandPartyRoute(
+  // Two rapid commands both arrive in tv-sync response.
+  const cmdRes1 = await commandPartyRoute(
     new Request(`http://localhost/app/api/party/${routeSession.code}/command`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "x-party-token": claimedRoute.remoteToken,
-        "x-forwarded-for": "10.0.0.6"
+        "x-forwarded-for": "10.0.0.7"
       },
       body: JSON.stringify({ command: "next" })
     }),
     paramsCtx
   );
-  assert.equal(cmdRes.status, 200);
-  assert.equal(cmdRes.headers.get("cache-control"), "no-store");
+  const cmdRes2 = await commandPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/command`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-token": claimedRoute.remoteToken,
+        "x-forwarded-for": "10.0.0.8"
+      },
+      body: JSON.stringify({ command: "pause" })
+    }),
+    paramsCtx
+  );
+  assert.equal(cmdRes1.status, 200);
+  assert.equal(cmdRes2.status, 200);
+
+  const wrongMixRes = await tvSyncPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/tv-sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-tv-secret": routeSession.tvSecret,
+        "x-forwarded-for": "10.0.0.9"
+      },
+      body: JSON.stringify({ mixId: 43, afterSeq: 0, trackIndex: 0, isPlaying: false })
+    }),
+    paramsCtx
+  );
+  assert.equal(wrongMixRes.status, 401);
 
   const syncRes = await tvSyncPartyRoute(
     new Request(`http://localhost/app/api/party/${routeSession.code}/tv-sync`, {
@@ -284,16 +442,25 @@ test("party session DB lifecycle: create, claim, command, sync, manage, expire",
       headers: {
         "Content-Type": "application/json",
         "x-party-tv-secret": routeSession.tvSecret,
-        "x-forwarded-for": "10.0.0.7"
+        "x-forwarded-for": "10.0.0.10"
       },
-      body: JSON.stringify({ trackIndex: 1, isPlaying: true, positionSeconds: 5, durationSeconds: 180 })
+      body: JSON.stringify({ mixId: 42, afterSeq: 0, trackIndex: 1, isPlaying: true, positionSeconds: 5, durationSeconds: 180 })
     }),
     paramsCtx
   );
   assert.equal(syncRes.status, 200);
   assert.equal(syncRes.headers.get("cache-control"), "no-store");
-  const syncBody = (await syncRes.json()) as { commandSeq: number; lastCommand: string; remoteConnected: boolean };
-  assert.equal(syncBody.commandSeq, 1);
-  assert.equal(syncBody.lastCommand, "next");
+  const syncBody = (await syncRes.json()) as {
+    commandSeq: number;
+    lastCommand: string;
+    commands: Array<{ seq: number; command: string }>;
+    remoteConnected: boolean;
+  };
+  assert.equal(syncBody.lastCommand, "pause");
+  assert.deepEqual(
+    syncBody.commands.map((c) => c.command),
+    ["next", "pause"]
+  );
+  assert.equal(syncBody.commandSeq, syncBody.commands[1]!.seq);
   assert.equal(syncBody.remoteConnected, true);
 });

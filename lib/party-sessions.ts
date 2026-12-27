@@ -6,13 +6,19 @@ import {
   PARTY_CODE_ALPHABET,
   type PartyPublicState
 } from "./party-code";
-import { sqlGet, sqlRun } from "./sql-bridge";
+import { sqlAll, sqlGet, sqlRun } from "./sql-bridge";
 
 export { formatPartyCode, normalizePartyCode, PARTY_CODE_ALPHABET, type PartyPublicState };
 export const PARTY_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const PARTY_PAIRING_WINDOW_MS = 5 * 60 * 1000;
 export const PARTY_TV_ONLINE_WINDOW_MS = 15 * 1000;
 export const MAX_REMOTE_TOKENS = 4;
+
+export type PartyQueuedCommand = {
+  seq: number;
+  command: string;
+  payload: Record<string, unknown>;
+};
 
 export function hashPartySecret(secret: string): string {
   return crypto.createHash("sha256").update(secret, "utf8").digest("hex");
@@ -79,7 +85,9 @@ export const partyTvSyncSchema = z.object({
   isPlaying: z.boolean(),
   positionSeconds: z.number().finite().min(0).max(86400).default(0),
   durationSeconds: z.number().finite().min(0).max(86400).default(0),
-  sourceKind: z.string().max(32).default("")
+  sourceKind: z.string().max(32).default(""),
+  afterSeq: z.number().int().min(0).optional(),
+  mixId: z.number().int().min(1).optional()
 });
 
 export type PartyTvSyncInput = z.infer<typeof partyTvSyncSchema>;
@@ -110,11 +118,18 @@ type PartySessionRow = {
   expires_at: number;
 };
 
+type PartyCommandRow = {
+  seq: number;
+  command: string;
+  payload: string;
+};
+
 export type PartySessionRecord = {
   code: string;
   formattedCode: string;
   mixId: number;
   tvSecretHash: string;
+  rawRemoteTokenHashes: string;
   remoteTokenHashes: string[];
   pairingOpenUntil: number;
   commandSeq: number;
@@ -152,12 +167,14 @@ function parsePayloadObject(raw: string): Record<string, unknown> {
 }
 
 function mapRow(row: PartySessionRow): PartySessionRecord {
+  const rawRemoteTokenHashes = typeof row.remote_token_hashes === "string" ? row.remote_token_hashes : "[]";
   return {
     code: row.code,
     formattedCode: formatPartyCode(row.code),
     mixId: Number(row.mix_id),
     tvSecretHash: row.tv_secret_hash,
-    remoteTokenHashes: parseStringArray(row.remote_token_hashes),
+    rawRemoteTokenHashes,
+    remoteTokenHashes: parseStringArray(rawRemoteTokenHashes),
     pairingOpenUntil: Number(row.pairing_open_until) || 0,
     commandSeq: Number(row.command_seq) || 0,
     lastCommand: row.last_command || "",
@@ -207,9 +224,7 @@ export async function pruneExpiredPartySessions(now = Date.now()): Promise<void>
 export async function createPartySession(mixId: number, now = Date.now()) {
   await pruneExpiredPartySessions(now);
   const tvSecret = generateSecret(32);
-  const remoteToken = generateSecret(24);
   const tvSecretHash = hashPartySecret(tvSecret);
-  const remoteTokenHashes = JSON.stringify([hashPartySecret(remoteToken)]);
   const pairingOpenUntil = now + PARTY_PAIRING_WINDOW_MS;
   const expiresAt = now + PARTY_SESSION_TTL_MS;
 
@@ -222,14 +237,14 @@ export async function createPartySession(mixId: number, now = Date.now()) {
           command_seq, last_command, last_command_payload,
           tv_track_index, tv_is_playing, tv_position_seconds, tv_duration_seconds,
           tv_source_kind, tv_heartbeat_at, remote_connected_at, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, 0, '', '{}', 0, 0, 0, 0, '', ?, 0, ?, ?)`,
-        [code, mixId, tvSecretHash, remoteTokenHashes, pairingOpenUntil, now, now, expiresAt]
+        ) VALUES (?, ?, ?, '[]', ?, 0, '', '{}', 0, 0, 0, 0, '', ?, 0, ?, ?)`,
+        [code, mixId, tvSecretHash, pairingOpenUntil, now, now, expiresAt]
       );
       return {
         code,
         formattedCode: formatPartyCode(code),
+        mixId,
         tvSecret,
-        remoteToken,
         pairingOpenUntil,
         expiresAt
       };
@@ -293,22 +308,36 @@ export async function claimPartyRemote(
 > {
   const session = await getPartySession(rawCode, now);
   if (!session) return { status: "not_found" };
-  if (session.pairingOpenUntil < now) return { status: "pairing_closed" };
+  if (session.pairingOpenUntil <= now) return { status: "pairing_closed" };
 
   const remoteToken = generateSecret(24);
   const nextHashes = [...session.remoteTokenHashes, hashPartySecret(remoteToken)].slice(
     -MAX_REMOTE_TOKENS
   );
+  const nextHashesJson = JSON.stringify(nextHashes);
 
-  await sqlRun(
+  // Enforce exclusive single-winner pairing atomically in SQL.
+  const result = await sqlRun(
     `UPDATE party_sessions
-     SET remote_token_hashes = ?, pairing_open_until = 0, remote_connected_at = ?
-     WHERE code = ?`,
-    [JSON.stringify(nextHashes), now, session.code]
+     SET remote_token_hashes = ?,
+         pairing_open_until = 0,
+         remote_connected_at = ?
+     WHERE code = ?
+       AND pairing_open_until > ?
+       AND expires_at > ?
+       AND remote_token_hashes = ?`,
+    [nextHashesJson, now, session.code, now, now, session.rawRemoteTokenHashes]
   );
+
+  if (result.changes !== 1) {
+    const latest = await getPartySession(session.code, now);
+    if (!latest) return { status: "not_found" };
+    return { status: "pairing_closed" };
+  }
 
   const updated: PartySessionRecord = {
     ...session,
+    rawRemoteTokenHashes: nextHashesJson,
     remoteTokenHashes: nextHashes,
     pairingOpenUntil: 0,
     remoteConnectedAt: now
@@ -351,14 +380,21 @@ export async function sendPartyCommand(
   if (input.positionSeconds !== undefined) payload.positionSeconds = input.positionSeconds;
   const payloadJson = JSON.stringify(payload);
 
+  const inserted = await sqlRun(
+    `INSERT INTO party_commands (session_code, command, payload, created_at)
+     VALUES (?, ?, ?, ?)`,
+    [session.code, input.command, payloadJson, now]
+  );
+  const seq = Number(inserted.lastInsertRowid) || session.commandSeq + 1;
+
   await sqlRun(
     `UPDATE party_sessions
-     SET command_seq = command_seq + 1,
+     SET command_seq = CASE WHEN ? > command_seq THEN ? ELSE command_seq END,
          last_command = ?,
          last_command_payload = ?,
          remote_connected_at = ?
      WHERE code = ?`,
-    [input.command, payloadJson, now, session.code]
+    [seq, seq, input.command, payloadJson, now, session.code]
   );
 
   const fresh = await getPartySession(session.code, now);
@@ -379,6 +415,7 @@ export async function syncPartyTv(
       commandSeq: number;
       lastCommand: string;
       lastCommandPayload: Record<string, unknown>;
+      commands: PartyQueuedCommand[];
       remoteConnected: boolean;
       pairingOpenUntil: number;
       expiresAt: number;
@@ -387,6 +424,9 @@ export async function syncPartyTv(
   const session = await getPartySession(rawCode, now);
   if (!session) return { status: "not_found" };
   if (!authorizePartyTv(session, tvSecret)) return { status: "unauthorized" };
+  if (input.mixId !== undefined && input.mixId !== session.mixId) {
+    return { status: "unauthorized" };
+  }
 
   await sqlRun(
     `UPDATE party_sessions
@@ -408,14 +448,40 @@ export async function syncPartyTv(
     ]
   );
 
+  let commands: PartyQueuedCommand[] = [];
+  let commandSeq = session.commandSeq;
+  if (input.afterSeq !== undefined) {
+    await sqlRun(`DELETE FROM party_commands WHERE session_code = ? AND seq <= ?`, [
+      session.code,
+      input.afterSeq
+    ]);
+    const rows = await sqlAll<PartyCommandRow>(
+      `SELECT seq, command, payload
+       FROM party_commands
+       WHERE session_code = ? AND seq > ?
+       ORDER BY seq ASC
+       LIMIT 50`,
+      [session.code, input.afterSeq]
+    );
+    commands = rows.map((row) => ({
+      seq: Number(row.seq),
+      command: row.command,
+      payload: parsePayloadObject(row.payload)
+    }));
+    if (commands.length > 0) {
+      commandSeq = Math.max(commandSeq, commands[commands.length - 1]!.seq);
+    }
+  }
+
   const remoteConnected =
     session.remoteConnectedAt > 0 && now - session.remoteConnectedAt <= PARTY_TV_ONLINE_WINDOW_MS;
 
   return {
     status: "ok",
-    commandSeq: session.commandSeq,
+    commandSeq,
     lastCommand: session.lastCommand,
     lastCommandPayload: session.lastCommandPayload,
+    commands,
     remoteConnected,
     pairingOpenUntil: session.pairingOpenUntil,
     expiresAt: session.expiresAt
@@ -431,7 +497,7 @@ export async function managePartySession(
   | { status: "not_found" }
   | { status: "unauthorized" }
   | { status: "ok"; pairingOpenUntil: number }
-  | { status: "ok"; remoteToken: string; pairingOpenUntil: 0 }
+  | { status: "ok"; pairingOpenUntil: 0; revoked: true }
   | { status: "ok"; ended: true }
 > {
   const session = await getPartySession(rawCode, now);
@@ -455,15 +521,13 @@ export async function managePartySession(
   }
 
   if (action === "revoke_remotes") {
-    const remoteToken = generateSecret(24);
-    const nextHashes = JSON.stringify([hashPartySecret(remoteToken)]);
     await sqlRun(
       `UPDATE party_sessions
-       SET remote_token_hashes = ?, remote_connected_at = 0, pairing_open_until = 0
+       SET remote_token_hashes = '[]', remote_connected_at = 0, pairing_open_until = 0
        WHERE code = ?`,
-      [nextHashes, session.code]
+      [session.code]
     );
-    return { status: "ok", remoteToken, pairingOpenUntil: 0 };
+    return { status: "ok", pairingOpenUntil: 0, revoked: true };
   }
 
   await sqlRun(`DELETE FROM party_sessions WHERE code = ?`, [session.code]);

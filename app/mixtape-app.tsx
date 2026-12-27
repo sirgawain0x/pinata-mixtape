@@ -545,6 +545,7 @@ export default function MixtapeApp({
   if (viewMode === "broadcast") {
     return selected ? (
       <PartyTvDeck
+        key={selected.id}
         initialMoments={moments}
         initialTrackIndex={urlTrackIndex ?? deepLinkTrackIndex ?? 0}
         mix={selected}
