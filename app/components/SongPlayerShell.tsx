@@ -1,7 +1,9 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import CassettePlayer from "./CassettePlayer";
+import { useCastOutput } from "../hooks/useCastOutput";
+import { useWakeLock } from "../hooks/useWakeLock";
 import { SongPlaybackMedia, useSongPlayback } from "../hooks/useSongPlayback";
 import type { SongPlaybackFields } from "../../lib/song-playback";
 
@@ -49,35 +51,69 @@ export default function SongPlayerShell({ song, embedOrigin = "" }: Props) {
   );
 
   const controls = useSongPlayback({ song: playbackSong, embedOrigin });
+  const [livepeerVideoEl, setLivepeerVideoEl] = useState<HTMLVideoElement | null>(null);
+  const castOutput = useCastOutput({
+    mediaElement: controls.livepeerPlaybackId ? livepeerVideoEl : controls.audioElement
+  });
+  const wakeLock = useWakeLock();
   const isLinkOnly = controls.sourceKind === "link_only";
   const progressPct =
     controls.duration > 0 ? Math.min(100, (controls.progress / controls.duration) * 100) : 0;
 
   return (
     <section className="mt-album-deck song-player-shell" aria-label="Track player">
-      {controls.sourceKind === "pinata" ? <CassettePlayer
-        artist={song.artist}
-        isPlaying={controls.isPlaying}
-        canPlay={controls.playerReady}
-        onToggle={controls.togglePlay}
-        title={song.title}
-      /> : null}
+      {controls.sourceKind === "pinata" ? (
+        <CassettePlayer
+          artist={song.artist}
+          canPlay={controls.playerReady}
+          isPlaying={controls.isPlaying}
+          onToggle={controls.togglePlay}
+          title={song.title}
+        />
+      ) : null}
       <SongPlaybackMedia
         controls={controls}
-        showVideo
+        onLivepeerMediaElement={setLivepeerVideoEl}
         onLivepeerPlaying={controls.onLivepeerPlaying}
         onLivepeerTime={controls.onLivepeerTime}
+        showVideo
       />
       <div className="song-player-controls">
         {isLinkOnly ? (
-          controls.outboundUrl
-            ? <button className="mt-primary" onClick={controls.openOutbound} type="button">Open listening link ↗</button>
-            : null
+          controls.outboundUrl ? (
+            <button className="mt-primary" onClick={controls.openOutbound} type="button">
+              Open listening link ↗
+            </button>
+          ) : null
         ) : isLinkOnly || ["pinata", "iframe"].includes(controls.sourceKind) ? null : (
-          <button className="mt-primary" disabled={!controls.playerReady} onClick={controls.togglePlay} type="button">
+          <button
+            className="mt-primary"
+            disabled={!controls.playerReady}
+            onClick={controls.togglePlay}
+            type="button"
+          >
             {!controls.playerReady ? "Loading…" : controls.isPlaying ? "Pause" : "Play"}
           </button>
         )}
+        {castOutput.canCastDirectMedia && !isLinkOnly && controls.sourceKind !== "youtube" && controls.sourceKind !== "iframe" ? (
+          <button
+            className="mt-action-subtle"
+            onClick={() => void castOutput.promptCast()}
+            type="button"
+          >
+            {castOutput.castLabel}
+          </button>
+        ) : null}
+        {wakeLock.supported && !isLinkOnly ? (
+          <button
+            aria-pressed={wakeLock.enabled}
+            className={wakeLock.enabled ? "mt-wake-btn mt-wake-btn-active" : "mt-wake-btn"}
+            onClick={wakeLock.toggle}
+            type="button"
+          >
+            {wakeLock.enabled ? "Screen awake" : "Keep awake"}
+          </button>
+        ) : null}
         {controls.duration > 0 ? (
           <div className="song-player-progress">
             <div className="song-player-progress-bar" style={{ width: `${progressPct}%` }} />
@@ -88,13 +124,21 @@ export default function SongPlayerShell({ song, embedOrigin = "" }: Props) {
         ) : null}
       </div>
 
-      {isLinkOnly && !controls.outboundUrl ? (
-        <p className="muted">
-          Playback is unavailable for this track.
+      {castOutput.statusMessage ? (
+        <p className="mt-note" role="status">
+          {castOutput.statusMessage}
         </p>
       ) : null}
 
-      {controls.error ? <p className="mt-error" role="alert">{controls.error}</p> : null}
+      {isLinkOnly && !controls.outboundUrl ? (
+        <p className="muted">Playback is unavailable for this track.</p>
+      ) : null}
+
+      {controls.error ? (
+        <p className="mt-error" role="alert">
+          {controls.error}
+        </p>
+      ) : null}
 
       <div className="link-row">
         {song.creativeTvUrl ? (

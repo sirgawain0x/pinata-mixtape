@@ -4,6 +4,7 @@ import {
   getSegmentYoutubeVideoId,
   isStationSegmentPlayable,
   nextStationIndex,
+  prevStationIndex,
   shouldContinueAfterError,
   type StationSegment,
 } from "../lib/station-playback";
@@ -34,6 +35,14 @@ test("nextStationIndex loops continuously for 24/7 radio", () => {
   assert.equal(nextStationIndex(6, 7), 0);
   assert.equal(nextStationIndex(0, 1), 0);
   assert.equal(nextStationIndex(0, 0), 0);
+});
+
+test("prevStationIndex wraps backward continuously for 24/7 radio", () => {
+  assert.equal(prevStationIndex(0, 7), 6);
+  assert.equal(prevStationIndex(1, 7), 0);
+  assert.equal(prevStationIndex(6, 7), 5);
+  assert.equal(prevStationIndex(0, 1), 0);
+  assert.equal(prevStationIndex(0, 0), 0);
 });
 
 test("shouldContinueAfterError stops infinite loop once entire queue fails", () => {

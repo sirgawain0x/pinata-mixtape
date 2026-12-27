@@ -9,6 +9,7 @@ import { youtubeEmbedUrl } from "../lib/youtube";
 import CassettePlayer from "./components/CassettePlayer";
 import LivepeerSongBridge from "./components/LivepeerSongBridge";
 import MixtapeEditor from "./components/MixtapeEditor";
+import PartyTvDeck from "./components/PartyTvDeck";
 import SignInButton from "./components/SignInButton";
 import { TipMeTokenModal } from "./components/TipMeTokenModal";
 
@@ -54,6 +55,10 @@ export type Track = {
   creativeTvUrl: string;
   embedSourceKind: "youtube" | "creativetv" | "iframe_allowed" | "link_only";
   embedIframeUrl: string;
+  audioCid?: string;
+  audioUrl?: string;
+  isCurated?: boolean;
+  livepeerPlaybackId?: string;
 };
 
 export type Mix = {
@@ -158,8 +163,6 @@ export default function MixtapeApp({
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [pendingVoice, setPendingVoice] = useState("am_adam");
   const [expandedTracks, setExpandedTracks] = useState<Record<string, boolean>>({});
-  const [latestBroadcastMoment, setLatestBroadcastMoment] = useState<MixMoment | null>(initialMoments[0] ?? null);
-  const [broadcastMomentPulse, setBroadcastMomentPulse] = useState(false);
   const [deepLinkTrackIndex, setDeepLinkTrackIndex] = useState<number | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playedRef = useRef<Record<string, boolean>>({});
@@ -194,9 +197,10 @@ export default function MixtapeApp({
   const mixPlayback = useMixPlayback({
     tracks: selected?.tracks ?? [],
     mixId: selected?.id ?? null,
+    mixTitle: selected?.title,
     ytElementId,
     initialTrackIndex: urlTrackIndex ?? deepLinkTrackIndex ?? 0,
-    enabled: Boolean(selected),
+    enabled: Boolean(selected) && viewMode !== "broadcast",
     onTrackPlaying: (trackIndex) => handleTrackPlayingRef.current(trackIndex),
     onLastTrackEnded: () => handleLastTrackEndedRef.current()
   });
@@ -224,12 +228,6 @@ export default function MixtapeApp({
     const response = await fetch("/app/api/timeline?limit=12");
     const data = (await response.json()) as { moments: MixMoment[] };
     setMoments(data.moments);
-    setLatestBroadcastMoment(data.moments[0] ?? null);
-  }
-
-  function triggerBroadcastMomentPulse() {
-    setBroadcastMomentPulse(true);
-    window.setTimeout(() => setBroadcastMomentPulse(false), 900);
   }
 
   useEffect(() => {
@@ -544,204 +542,19 @@ export default function MixtapeApp({
   const nowPlayingTrack = mixPlayback.nowPlaying ?? selected?.tracks[currentTrackIndex] ?? null;
   const playableCount = mixPlayback.playableQueue.length;
 
-  const broadcastTrack = selected?.tracks[currentTrackIndex] ?? selected?.tracks[0] ?? null;
-  const broadcastQueue = selected?.tracks.slice(currentTrackIndex + 1, currentTrackIndex + 4) ?? [];
-  const shareUrl = useMemo(() => {
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.set("mix", String(selected?.id ?? ""));
-      url.searchParams.set("view", "broadcast");
-      return url.toString();
-    }
-
-    if (!selected) return "";
-    return `https://xjmsnx0f.agents.pinata.cloud/app?mix=${selected.id}&view=broadcast`;
-  }, [selected]);
-  const qrUrl = shareUrl
-    ? `https://api.qrserver.com/v1/create-qr-code/?size=240x240&margin=0&data=${encodeURIComponent(shareUrl)}`
-    : "";
-
-  useEffect(() => {
-    if (viewMode !== "broadcast") return;
-
-    let cancelled = false;
-
-    async function pollLatestMoment() {
-      try {
-        const response = await fetch("/app/api/timeline?limit=1");
-        if (!response.ok) return;
-        const data = (await response.json()) as { moments: MixMoment[] };
-        if (!cancelled) {
-          const nextMoment = data.moments[0] ?? null;
-          setLatestBroadcastMoment((current) => {
-            const changed = (current?.id ?? null) !== (nextMoment?.id ?? null);
-            if (changed && nextMoment) {
-              triggerBroadcastMomentPulse();
-            }
-            return nextMoment;
-          });
-        }
-      } catch {
-        // ignore transient polling errors in broadcast mode
-      }
-    }
-
-    void pollLatestMoment();
-    const interval = window.setInterval(() => {
-      void pollLatestMoment();
-    }, 15000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [viewMode]);
-
   if (viewMode === "broadcast") {
-    return (
+    return selected ? (
+      <PartyTvDeck
+        initialMoments={moments}
+        initialTrackIndex={urlTrackIndex ?? deepLinkTrackIndex ?? 0}
+        mix={selected}
+        onBack={() => switchView("explorer")}
+        onLastTrackEnded={() => handleLastTrackEndedRef.current()}
+        onTrackPlaying={(trackIndex) => handleTrackPlayingRef.current(trackIndex)}
+      />
+    ) : (
       <main className="broadcast-shell">
-        {selected ? (
-          <section className="broadcast-deck">
-            <div className="broadcast-nav">
-              <button className="secondary-button" onClick={() => switchView("explorer")} type="button">
-                ← Back to crate
-              </button>
-            </div>
-            <div className="broadcast-stage">
-              <div className="broadcast-stage-backdrop" aria-hidden="true" />
-              <div className="broadcast-stage-overlay" />
-              <div className="broadcast-player-frame">
-                {mixPlayback.showYoutubeEmbed || mixPlayback.iframeUrl || mixPlayback.livepeerPlaybackId ? (
-                  <div className="mix-player-embed broadcast-embed">
-                    {mixPlayback.showYoutubeEmbed ? (
-                      <div className="yt-player-shell" id={`yt-player-broadcast-${selected.id}`} />
-                    ) : null}
-                    {mixPlayback.iframeUrl ? (
-                      <iframe
-                        allow="autoplay; encrypted-media; fullscreen"
-                        className="mix-iframe-embed"
-                        ref={mixPlayback.iframeRef}
-                        src={mixPlayback.iframeUrl}
-                        title={`${nowPlayingTrack?.title ?? selected.title} embed`}
-                      />
-                    ) : null}
-                    {mixPlayback.livepeerPlaybackId ? (
-                      <LivepeerSongBridge
-                        isPlaying={playlistIsPlaying}
-                        onPlayingChange={mixPlayback.setIsPlaying}
-                        playbackId={mixPlayback.livepeerPlaybackId}
-                      />
-                    ) : null}
-                    {mixPlayback.error ? (
-                      <div className="yt-player-error">
-                        <strong>{mixPlayback.error.title}</strong> — {mixPlayback.error.artist}
-                        <p>{mixPlayback.error.message}</p>
-                        {mixPlayback.error.url ? (
-                          <a href={mixPlayback.error.url} rel="noopener noreferrer" target="_blank">
-                            {mixPlayback.error.videoId ?? mixPlayback.error.url}
-                          </a>
-                        ) : null}
-                        <button className="secondary-button" onClick={mixPlayback.skip} type="button">
-                          Skip track
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="broadcast-fallback-art">
-                    <span className="eyebrow">No in-app playback sources</span>
-                    <h2>{selected.title}</h2>
-                    <p>{selected.description}</p>
-                  </div>
-                )}
-              </div>
-
-              <div className="broadcast-now-playing">
-                <span className="eyebrow">Now playing</span>
-                <h1>{broadcastTrack?.title ?? selected.title}</h1>
-                <p>{broadcastTrack ? broadcastTrack.artist : selected.djPersona}</p>
-                <div className="broadcast-meta-row">
-                  {broadcastTrack?.duration ? <span>{broadcastTrack.duration}</span> : null}
-                  {selected.duration ? <span>Mix {selected.duration}</span> : null}
-                  <span>{selected.tracks.length} tracks</span>
-                </div>
-              </div>
-            </div>
-
-            <aside className="broadcast-rail">
-              <div className="broadcast-rail-block">
-                <p className="eyebrow">Mix title</p>
-                <h2>{selected.title}</h2>
-                <p className="broadcast-description">{selected.description}</p>
-              </div>
-
-              <div className="broadcast-rail-block broadcast-qr-block">
-                <p className="eyebrow">Open this mix</p>
-                {qrUrl ? <img alt={`QR for ${selected.title}`} className="broadcast-qr" src={qrUrl} /> : null}
-                <small>{shareUrl.replace(/^https?:\/\//, "")}</small>
-              </div>
-
-              <div className="broadcast-rail-block">
-                <p className="eyebrow">Deck accent</p>
-                <CassettePlayer
-                  artist={nowPlayingTrack?.artist ?? selected.djPersona}
-                  canPlay={mixPlayback.canPlay}
-                  isPlaying={playlistIsPlaying}
-                  onToggle={mixPlayback.togglePlay}
-                  size="mini"
-                  title={nowPlayingTrack?.title ?? selected.title}
-                  trackCount={playableCount}
-                  trackIndex={mixPlayback.queuePosition}
-                />
-              </div>
-
-              <div className="broadcast-rail-block">
-                <p className="eyebrow">Up next</p>
-                <div className="broadcast-queue">
-                  {broadcastQueue.length > 0 ? (
-                    broadcastQueue.map((track, index) => (
-                      <article className="broadcast-queue-item" key={`${track.artist}-${track.title}`}>
-                        <span>{String(currentTrackIndex + index + 2).padStart(2, "0")}</span>
-                        <div>
-                          <strong>{track.title}</strong>
-                          <small>{track.artist}</small>
-                        </div>
-                      </article>
-                    ))
-                  ) : (
-                    <p className="muted">No more queued tracks yet.</p>
-                  )}
-                </div>
-              </div>
-
-              <div className={broadcastMomentPulse ? "broadcast-rail-block broadcast-module-slot broadcast-module-slot-pulse" : "broadcast-rail-block broadcast-module-slot"}>
-                <p className="eyebrow">Live note</p>
-                {latestBroadcastMoment ? (
-                  <div>
-                    <strong>{latestBroadcastMoment.title}</strong>
-                    <p>{latestBroadcastMoment.body}</p>
-                    <small>
-                      {latestBroadcastMoment.kind}
-                      {latestBroadcastMoment.createdAt
-                        ? ` · ${new Date(`${latestBroadcastMoment.createdAt}Z`).toLocaleTimeString([], {
-                            hour: "numeric",
-                            minute: "2-digit"
-                          })}`
-                        : ""}
-                    </small>
-                  </div>
-                ) : (
-                  <div>
-                    <strong>No live notes yet</strong>
-                    <p>Add a timeline note in chat and it will show up here on the broadcast deck.</p>
-                  </div>
-                )}
-              </div>
-            </aside>
-          </section>
-        ) : (
-          <div className="empty">Save a tape in chat to start building your listening memory.</div>
-        )}
+        <div className="empty">Save a tape in chat to start building your listening memory.</div>
       </main>
     );
   }
@@ -1078,10 +891,14 @@ export default function MixtapeApp({
                     </div>
                     {hosted ? <small>Voice: {hosted.voice}</small> : <small>No generated narration yet for this mix.</small>}
                   </div>
-                  {(mixPlayback.showYoutubeEmbed || mixPlayback.iframeUrl || mixPlayback.livepeerPlaybackId) && (
+                  {(mixPlayback.hasYoutubeTrack || mixPlayback.iframeUrl || mixPlayback.livepeerPlaybackId) && (
                     <div className="mix-player-embed">
-                      {mixPlayback.showYoutubeEmbed ? (
-                        <div className="yt-player-shell" id={`yt-player-${selected.id}`} />
+                      {mixPlayback.hasYoutubeTrack ? (
+                        <div
+                          className="yt-player-shell"
+                          id={`yt-player-${selected.id}`}
+                          style={{ display: mixPlayback.showYoutubeEmbed ? "block" : "none" }}
+                        />
                       ) : null}
                       {mixPlayback.iframeUrl ? (
                         <iframe

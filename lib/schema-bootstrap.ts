@@ -307,10 +307,35 @@ const PLAYLIST_DRAFT_PAYMENTS_DDL = `
   );
 `;
 
+const PARTY_SESSIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS party_sessions (
+    code TEXT PRIMARY KEY,
+    mix_id INTEGER NOT NULL,
+    tv_secret_hash TEXT NOT NULL,
+    remote_token_hashes TEXT NOT NULL DEFAULT '[]',
+    pairing_open_until INTEGER NOT NULL DEFAULT 0,
+    command_seq INTEGER NOT NULL DEFAULT 0,
+    last_command TEXT NOT NULL DEFAULT '',
+    last_command_payload TEXT NOT NULL DEFAULT '{}',
+    tv_track_index INTEGER NOT NULL DEFAULT 0,
+    tv_is_playing INTEGER NOT NULL DEFAULT 0,
+    tv_position_seconds REAL NOT NULL DEFAULT 0,
+    tv_duration_seconds REAL NOT NULL DEFAULT 0,
+    tv_source_kind TEXT NOT NULL DEFAULT '',
+    tv_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+    remote_connected_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY(mix_id) REFERENCES mixes(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_party_sessions_expires ON party_sessions(expires_at);
+`;
+
 export function bootstrapSqlite(database: SqliteDb): void {
   database.exec(MIX_SCHEMA_DDL);
   database.exec(STATION_SCHEMA_DDL);
   database.exec(PLAYLIST_DRAFT_PAYMENTS_DDL);
+  database.exec(PARTY_SESSIONS_DDL);
 
   const mixColumns = database.prepare("PRAGMA table_info(mixes)").all() as { name: string }[];
   for (const [name, definition] of [
@@ -421,7 +446,9 @@ export function bootstrapSqlite(database: SqliteDb): void {
 }
 
 export async function bootstrapLibsql(client: Client): Promise<void> {
-  await client.executeMultiple(MIX_SCHEMA_DDL + STATION_SCHEMA_DDL + PLAYLIST_DRAFT_PAYMENTS_DDL);
+  await client.executeMultiple(
+    MIX_SCHEMA_DDL + STATION_SCHEMA_DDL + PLAYLIST_DRAFT_PAYMENTS_DDL + PARTY_SESSIONS_DDL
+  );
 
   const tryAlter = async (sql: string) => {
     try {

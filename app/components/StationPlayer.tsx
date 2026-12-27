@@ -5,10 +5,14 @@ import {
   getSegmentYoutubeVideoId,
   isStationSegmentPlayable,
   nextStationIndex,
+  prevStationIndex,
   shouldContinueAfterError,
   type StationSegment,
 } from "../../lib/station-playback";
 import { mountYoutubePlayer } from "../../lib/youtube-iframe-api";
+import { useCastOutput } from "../hooks/useCastOutput";
+import { useMediaSession } from "../hooks/useMediaSession";
+import { useWakeLock } from "../hooks/useWakeLock";
 
 type StationYtPlayer = {
   loadVideoById?: (videoId: string) => void;
@@ -55,8 +59,11 @@ export default function StationPlayer({
   const [stationNotice, setStationNotice] = useState("");
   const [playbackNonce, setPlaybackNonce] = useState(0);
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
+  const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
 
   const audioRef = useRef<HTMLAudioElement>(null);
+  const wakeLock = useWakeLock();
+  const castOutput = useCastOutput({ mediaElement: audioEl });
   const ytHostRef = useRef<HTMLDivElement>(null);
   const ytPlayerRef = useRef<StationYtPlayer | null>(null);
   const pendingYoutubeRef = useRef<{ videoId: string; autoplay: boolean } | null>(null);
@@ -236,6 +243,40 @@ export default function StationPlayer({
     consecutiveErrorsRef.current = 0;
     advance();
   }, [advance, beginPlayback]);
+
+  const skipPrev = useCallback(() => {
+    clearErrorSkipTimer();
+    clearTextTimer();
+    clearYoutubeVerifyTimer();
+    beginPlayback();
+    consecutiveErrorsRef.current = 0;
+    const len = queueRef.current.length;
+    if (len <= 1) return;
+    setIndex((prev) => prevStationIndex(prev, len));
+    setPlaybackNonce((n) => n + 1);
+  }, [beginPlayback, clearErrorSkipTimer, clearTextTimer, clearYoutubeVerifyTimer]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    setAudioEl(audio);
+    if (!audio) return;
+    audio.setAttribute("x-webkit-airplay", "allow");
+    if ("disableRemotePlayback" in audio) {
+      audio.disableRemotePlayback = false;
+    }
+  }, [queue.length]);
+
+  useMediaSession({
+    enabled: Boolean(current && queue.length > 0),
+    title: current?.title || segmentLabel(current) || stationName,
+    artist: current?.song?.artist || stationName,
+    album: stationName,
+    isPlaying,
+    onPlay: startOrResume,
+    onPause: pauseStation,
+    onPrevious: queue.length > 1 ? skipPrev : undefined,
+    onNext: queue.length > 1 ? skipNext : undefined
+  });
 
   const selectSegment = useCallback(
     (segmentIndex: number) => {
@@ -500,6 +541,9 @@ export default function StationPlayer({
   return (
     <div className="station-player">
       <div className="station-controls">
+        <button className="secondary-button" onClick={skipPrev} type="button" disabled={queue.length <= 1}>
+          ⏮ Prev
+        </button>
         {isPlaying && !autoplayBlocked ? (
           <button className="start-station" onClick={pauseStation} type="button">
             ⏸ Pause {stationName}
@@ -512,10 +556,35 @@ export default function StationPlayer({
         <button className="secondary-button" onClick={skipNext} type="button" disabled={queue.length <= 1}>
           Next ⏭
         </button>
+        {castOutput.canCastDirectMedia && !isYoutube && !isMusicIframe ? (
+          <button
+            className="secondary-button"
+            onClick={() => void castOutput.promptCast()}
+            type="button"
+          >
+            {castOutput.castLabel}
+          </button>
+        ) : null}
+        {wakeLock.supported ? (
+          <button
+            aria-pressed={wakeLock.enabled}
+            className={wakeLock.enabled ? "secondary-button mt-wake-btn mt-wake-btn-active" : "secondary-button mt-wake-btn"}
+            onClick={wakeLock.toggle}
+            type="button"
+          >
+            {wakeLock.enabled ? "Screen awake" : "Keep awake"}
+          </button>
+        ) : null}
         <span className="station-live-meta">
           24/7 Continuous Radio · Track {safeIndex + 1} of {queue.length}
         </span>
       </div>
+
+      {castOutput.statusMessage ? (
+        <p className="station-status" role="status">
+          {castOutput.statusMessage}
+        </p>
+      ) : null}
 
       {stationNotice ? (
         <p className="station-status" role="status">
@@ -554,6 +623,7 @@ export default function StationPlayer({
         <audio
           ref={audioRef}
           controls={!isYoutube && !isMusicIframe}
+          playsInline
           onPlay={() => {
             consecutiveErrorsRef.current = 0;
             startedRef.current = true;
@@ -563,6 +633,24 @@ export default function StationPlayer({
           }}
           onPause={() => setIsPlaying(false)}
           onEnded={() => {
+            const len = queueRef.current.length;
+            const nextIdx = nextStationIndex(indexRef.current, len);
+            const nextSeg = len > 0 ? queueRef.current[nextIdx] : undefined;
+            const nextUrl = nextSeg ? audioPlayableUrl(nextSeg) : "";
+            const audio = audioRef.current;
+            if (nextSeg && nextUrl && audio && !getSegmentYoutubeVideoId(nextSeg)) {
+              const sourceKey = `${nextSeg.id}:${nextUrl}`;
+              audioSourceKeyRef.current = sourceKey;
+              lastAudioSegmentIdRef.current = nextSeg.id;
+              audio.src = nextUrl;
+              audio.load();
+              void audio.play().catch(() => {
+                setIsPlaying(false);
+                setAutoplayBlocked(true);
+              });
+              advance();
+              return;
+            }
             setIsPlaying(false);
             advance();
           }}
