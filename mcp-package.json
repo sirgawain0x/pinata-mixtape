@@ -1,0 +1,18 @@
+{
+  "name": "mixtape-mcp",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "mcp-server.ts",
+  "scripts": {
+    "mcp": "tsx mcp-server.ts",
+    "mcp:dev": "tsx watch mcp-server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.3"
+  }
+}
