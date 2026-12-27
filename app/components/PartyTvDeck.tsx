@@ -11,7 +11,7 @@ import {
   parseSavedTvPartySession,
   requestClosePartyPairing,
   resolvePartyPairingUrl,
-  shouldClosePairingAfterSync,
+  resolveTvSyncPairingUi,
   type SavedTvPartySession
 } from "../../lib/party-code";
 import { useCastOutput } from "../hooks/useCastOutput";
@@ -46,6 +46,7 @@ type PartyTvSyncResponse = {
   lastCommandPayload: Record<string, unknown>;
   commands?: PartyQueuedCommand[];
   remoteConnected: boolean;
+  pairingOpen?: boolean;
   pairingOpenUntil: number;
   expiresAt: number;
 };
@@ -519,26 +520,29 @@ export default function PartyTvDeck({
         );
       }
 
+      const wasConnected = prevRemoteConnectedRef.current;
+      prevRemoteConnectedRef.current = data.remoteConnected;
+      setRemoteConnected(data.remoteConnected);
+
       if (pairingEpochRef.current === pairingEpoch) {
         if (current.pairingOpenUntil !== data.pairingOpenUntil) {
           persistSession({ ...current, pairingOpenUntil: data.pairingOpenUntil });
         }
-        if (shouldClosePairingAfterSync(pairingOpenRef.current, data.pairingOpenUntil)) {
+        const uiUpdate = resolveTvSyncPairingUi({
+          pairingOpen: pairingOpenRef.current,
+          wasRemoteConnected: wasConnected,
+          remoteConnected: data.remoteConnected,
+          pairingOpenUntil: data.pairingOpenUntil,
+          serverPairingOpen: data.pairingOpen
+        });
+        if (uiUpdate.shouldClosePairing) {
           pairingOpenRef.current = false;
           setPairingOpen(false);
           setPairingWarning("");
         }
-      }
-
-      const wasConnected = prevRemoteConnectedRef.current;
-      prevRemoteConnectedRef.current = data.remoteConnected;
-      setRemoteConnected(data.remoteConnected);
-      // Automatically return to Guest Mix QR once a phone connects so guests don't hijack the remote.
-      if (!wasConnected && data.remoteConnected && pairingEpochRef.current === pairingEpoch) {
-        pairingOpenRef.current = false;
-        setPairingOpen(false);
-        setPairingWarning("");
-        setPairingNotice("Phone remote connected.");
+        if (uiUpdate.notice) {
+          setPairingNotice(uiUpdate.notice);
+        }
       }
     } catch {
       // Ignore transient network errors.

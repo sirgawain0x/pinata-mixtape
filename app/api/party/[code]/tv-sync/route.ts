@@ -64,6 +64,7 @@ export async function POST(request: Request, context: Context) {
       lastCommandPayload: result.lastCommandPayload,
       commands: result.commands,
       remoteConnected: result.remoteConnected,
+      pairingOpen: result.pairingOpen,
       pairingOpenUntil: result.pairingOpenUntil,
       expiresAt: result.expiresAt
     },

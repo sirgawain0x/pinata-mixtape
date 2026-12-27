@@ -15,6 +15,7 @@ import {
   requestClosePartyPairing,
   resolveClosePairingOutcome,
   resolvePartyPairingUrl,
+  resolveTvSyncPairingUi,
   shouldClosePairingAfterSync,
   type SavedTvPartySession
 } from "../lib/party-code";
@@ -601,6 +602,193 @@ test("party session DB lifecycle and PR #92 regression fixes", async (t) => {
     paramsCtx
   );
   assert.equal(claimAfterClose.status, 403);
+
+  // Reconnecting existing phone while pairing is open must NOT auto-dismiss the pairing QR.
+  const reopenForReconnect = await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "reopen_pairing" })
+    }),
+    paramsCtx
+  );
+  assert.equal(reopenForReconnect.status, 200);
+
+  const existingPhoneReconnect = await getPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      headers: { "x-party-token": claimedRoute.remoteToken }
+    }),
+    paramsCtx
+  );
+  assert.equal(existingPhoneReconnect.status, 200);
+
+  const syncWhileOpenRes = await tvSyncPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/tv-sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-tv-secret": routeSession.tvSecret,
+        "x-forwarded-for": "10.0.0.15"
+      },
+      body: JSON.stringify({ mixId: 42, trackIndex: 1, isPlaying: false })
+    }),
+    paramsCtx
+  );
+  assert.equal(syncWhileOpenRes.status, 200);
+  const syncWhileOpenBody = (await syncWhileOpenRes.json()) as {
+    remoteConnected: boolean;
+    pairingOpen: boolean;
+    pairingOpenUntil: number;
+  };
+  assert.equal(syncWhileOpenBody.remoteConnected, true);
+  assert.equal(syncWhileOpenBody.pairingOpen, true);
+  assert.ok(syncWhileOpenBody.pairingOpenUntil > 0);
+  const reconnectUi = resolveTvSyncPairingUi({
+    pairingOpen: true,
+    wasRemoteConnected: false,
+    remoteConnected: syncWhileOpenBody.remoteConnected,
+    pairingOpenUntil: syncWhileOpenBody.pairingOpenUntil,
+    serverPairingOpen: syncWhileOpenBody.pairingOpen
+  });
+  assert.equal(reconnectUi.shouldClosePairing, false);
+  assert.match(reconnectUi.notice, /pairing is still open/i);
+
+  // Once the server closes pairing, tv-sync confirms closure and allows automatic QR dismissal.
+  const closeAfterReconnect = await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "close_pairing" })
+    }),
+    paramsCtx
+  );
+  assert.equal(closeAfterReconnect.status, 200);
+
+  const syncAfterCloseRes = await tvSyncPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/tv-sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-tv-secret": routeSession.tvSecret,
+        "x-forwarded-for": "10.0.0.16"
+      },
+      body: JSON.stringify({ mixId: 42, trackIndex: 1, isPlaying: false })
+    }),
+    paramsCtx
+  );
+  assert.equal(syncAfterCloseRes.status, 200);
+  const syncAfterCloseBody = (await syncAfterCloseRes.json()) as {
+    remoteConnected: boolean;
+    pairingOpen: boolean;
+    pairingOpenUntil: number;
+  };
+  assert.equal(syncAfterCloseBody.pairingOpen, false);
+  assert.equal(syncAfterCloseBody.pairingOpenUntil, 0);
+  const closedUi = resolveTvSyncPairingUi({
+    pairingOpen: true,
+    wasRemoteConnected: false,
+    remoteConnected: syncAfterCloseBody.remoteConnected,
+    pairingOpenUntil: syncAfterCloseBody.pairingOpenUntil,
+    serverPairingOpen: syncAfterCloseBody.pairingOpen
+  });
+  assert.equal(closedUi.shouldClosePairing, true);
+  assert.equal(closedUi.notice, "Phone remote connected.");
+
+  // Verify expired pairing_open_until normalizes to pairingOpen: false and pairingOpenUntil: 0.
+  await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "reopen_pairing" })
+    }),
+    paramsCtx
+  );
+  const futureNow = Date.now() + PARTY_PAIRING_WINDOW_MS + 1000;
+  const expiredSync = await syncPartyTv(
+    routeSession.code,
+    routeSession.tvSecret,
+    { mixId: 42, trackIndex: 1, isPlaying: false, positionSeconds: 0, durationSeconds: 100, sourceKind: "pinata" },
+    futureNow
+  );
+  assert.equal(expiredSync.status, "ok");
+  assert.equal(expiredSync.pairingOpen, false);
+  assert.equal(expiredSync.pairingOpenUntil, 0);
+});
+
+test("resolveTvSyncPairingUi gates automatic QR dismissal on server pairing state", () => {
+  const now = 1_700_000_000_000;
+
+  // Existing phone reconnecting while server pairing window is still open keeps QR visible.
+  assert.deepEqual(
+    resolveTvSyncPairingUi({
+      pairingOpen: true,
+      wasRemoteConnected: false,
+      remoteConnected: true,
+      pairingOpenUntil: now + 180_000,
+      serverPairingOpen: true,
+      now
+    }),
+    {
+      shouldClosePairing: false,
+      notice: "Existing phone remote reconnected — pairing is still open."
+    }
+  );
+
+  // New phone claiming with server-confirmed closure dismisses QR with standard notice.
+  assert.deepEqual(
+    resolveTvSyncPairingUi({
+      pairingOpen: true,
+      wasRemoteConnected: false,
+      remoteConnected: true,
+      pairingOpenUntil: 0,
+      serverPairingOpen: false,
+      now
+    }),
+    {
+      shouldClosePairing: true,
+      notice: "Phone remote connected."
+    }
+  );
+
+  // serverPairingOpen takes precedence over client clock skew in both directions.
+  assert.equal(
+    shouldClosePairingAfterSync(true, now + 60_000, now, false),
+    true
+  );
+  assert.equal(
+    shouldClosePairingAfterSync(true, now - 60_000, now, true),
+    false
+  );
+  assert.deepEqual(
+    resolveTvSyncPairingUi({
+      pairingOpen: true,
+      wasRemoteConnected: false,
+      remoteConnected: true,
+      pairingOpenUntil: now - 60_000,
+      serverPairingOpen: true,
+      now
+    }),
+    {
+      shouldClosePairing: false,
+      notice: "Existing phone remote reconnected — pairing is still open."
+    }
+  );
+
+  // Server-side expiry without remote connection closes QR quietly.
+  assert.deepEqual(
+    resolveTvSyncPairingUi({
+      pairingOpen: true,
+      wasRemoteConnected: false,
+      remoteConnected: false,
+      pairingOpenUntil: 0,
+      serverPairingOpen: false,
+      now
+    }),
+    {
+      shouldClosePairing: true,
+      notice: ""
+    }
+  );
 });
 
 test("resolveClosePairingOutcome and requestClosePartyPairing keep QR open with warning on failures", async () => {

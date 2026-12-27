@@ -417,6 +417,7 @@ export async function syncPartyTv(
       lastCommandPayload: Record<string, unknown>;
       commands: PartyQueuedCommand[];
       remoteConnected: boolean;
+      pairingOpen: boolean;
       pairingOpenUntil: number;
       expiresAt: number;
     }
@@ -475,6 +476,7 @@ export async function syncPartyTv(
 
   const remoteConnected =
     session.remoteConnectedAt > 0 && now - session.remoteConnectedAt <= PARTY_TV_ONLINE_WINDOW_MS;
+  const pairingOpen = session.pairingOpenUntil > now;
 
   return {
     status: "ok",
@@ -483,7 +485,8 @@ export async function syncPartyTv(
     lastCommandPayload: session.lastCommandPayload,
     commands,
     remoteConnected,
-    pairingOpenUntil: session.pairingOpenUntil,
+    pairingOpen,
+    pairingOpenUntil: pairingOpen ? session.pairingOpenUntil : 0,
     expiresAt: session.expiresAt
   };
 }

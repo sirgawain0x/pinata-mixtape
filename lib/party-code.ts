@@ -85,9 +85,50 @@ export function resolvePartyPairingUrl(code: string, origin = ""): string {
 export function shouldClosePairingAfterSync(
   pairingOpen: boolean,
   pairingOpenUntil: number,
-  now = Date.now()
+  now = Date.now(),
+  serverPairingOpen?: boolean
 ): boolean {
-  return pairingOpen && pairingOpenUntil <= now;
+  if (!pairingOpen) return false;
+  if (typeof serverPairingOpen === "boolean") {
+    return !serverPairingOpen;
+  }
+  return pairingOpenUntil <= now;
+}
+
+export type TvSyncPairingUiUpdate = {
+  shouldClosePairing: boolean;
+  notice: string;
+};
+
+export function resolveTvSyncPairingUi(params: {
+  pairingOpen: boolean;
+  wasRemoteConnected: boolean;
+  remoteConnected: boolean;
+  pairingOpenUntil: number;
+  serverPairingOpen?: boolean;
+  now?: number;
+}): TvSyncPairingUiUpdate {
+  const shouldClosePairing = shouldClosePairingAfterSync(
+    params.pairingOpen,
+    params.pairingOpenUntil,
+    params.now,
+    params.serverPairingOpen
+  );
+
+  if (!params.wasRemoteConnected && params.remoteConnected) {
+    return {
+      shouldClosePairing,
+      notice:
+        params.pairingOpen && !shouldClosePairing
+          ? "Existing phone remote reconnected — pairing is still open."
+          : "Phone remote connected."
+    };
+  }
+
+  return {
+    shouldClosePairing,
+    notice: ""
+  };
 }
 
 export type ClosePairingOutcome =
