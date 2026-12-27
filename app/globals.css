@@ -3754,6 +3754,14 @@ a:not(:where(#privy-dialog, #privy-dialog *)).mix-card:hover {
   color: #00f5a0;
 }
 
+.party-tv-status-warning {
+  color: #ffb454;
+  background: rgba(255, 180, 84, 0.12);
+  border: 1px solid rgba(255, 180, 84, 0.45);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
 .party-tv-code {
   font-family: var(--plex-mono, monospace);
   font-size: clamp(1.6rem, 2.4vw, 2.2rem);

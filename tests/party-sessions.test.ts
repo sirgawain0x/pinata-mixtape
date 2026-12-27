@@ -5,9 +5,18 @@ import path from "node:path";
 import { test } from "node:test";
 import { getSqliteDatabase } from "../lib/db";
 import {
+  applyPartyRemoteCommands,
+  resolvePlaybackToggleIntent,
+  transitionSyncPlaybackState,
+  type SyncPlaybackState
+} from "../lib/mix-playback-state";
+import {
   parseSavedTvPartySession,
+  requestClosePartyPairing,
+  resolveClosePairingOutcome,
   resolvePartyPairingUrl,
-  shouldClosePairingAfterSync
+  shouldClosePairingAfterSync,
+  type SavedTvPartySession
 } from "../lib/party-code";
 import {
   authorizePartyRemote,
@@ -463,4 +472,195 @@ test("party session DB lifecycle and PR #92 regression fixes", async (t) => {
   );
   assert.equal(syncBody.commandSeq, syncBody.commands[1]!.seq);
   assert.equal(syncBody.remoteConnected, true);
+
+  // Two rapid "toggle" commands sent before one tv-sync poll both arrive and cancel out synchronously.
+  const toggle1 = await commandPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/command`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-token": claimedRoute.remoteToken,
+        "x-forwarded-for": "10.0.0.11"
+      },
+      body: JSON.stringify({ command: "toggle" })
+    }),
+    paramsCtx
+  );
+  const toggle2 = await commandPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/command`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-token": claimedRoute.remoteToken,
+        "x-forwarded-for": "10.0.0.12"
+      },
+      body: JSON.stringify({ command: "toggle" })
+    }),
+    paramsCtx
+  );
+  assert.equal(toggle1.status, 200);
+  assert.equal(toggle2.status, 200);
+
+  const toggleSyncRes = await tvSyncPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/tv-sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-party-tv-secret": routeSession.tvSecret,
+        "x-forwarded-for": "10.0.0.13"
+      },
+      body: JSON.stringify({ mixId: 42, afterSeq: syncBody.commandSeq, trackIndex: 1, isPlaying: false })
+    }),
+    paramsCtx
+  );
+  assert.equal(toggleSyncRes.status, 200);
+  const toggleSyncBody = (await toggleSyncRes.json()) as {
+    commands: Array<{ seq: number; command: string; payload?: Record<string, unknown> }>;
+  };
+  assert.deepEqual(
+    toggleSyncBody.commands.map((c) => c.command),
+    ["toggle", "toggle"]
+  );
+  let playbackState: SyncPlaybackState = { isPlaying: false, pendingAutoplay: false };
+  const dispatched: string[] = [];
+  const nextAppliedSeq = applyPartyRemoteCommands(toggleSyncBody.commands, syncBody.commandSeq, {
+    play: () => {
+      playbackState = transitionSyncPlaybackState(playbackState, "play").next;
+      dispatched.push("play");
+    },
+    pause: () => {
+      playbackState = transitionSyncPlaybackState(playbackState, "pause").next;
+      dispatched.push("pause");
+    },
+    togglePlay: () => {
+      if (resolvePlaybackToggleIntent(playbackState) === "pause") {
+        playbackState = transitionSyncPlaybackState(playbackState, "pause").next;
+        dispatched.push("pause");
+      } else {
+        playbackState = transitionSyncPlaybackState(playbackState, "play").next;
+        dispatched.push("play");
+      }
+    },
+    skip: () => dispatched.push("next"),
+    previous: () => dispatched.push("previous"),
+    playTrack: (idx) => dispatched.push(`select_track:${idx}`),
+    seek: (sec) => dispatched.push(`seek:${sec}`)
+  });
+  assert.equal(nextAppliedSeq, toggleSyncBody.commands[1]!.seq);
+  assert.deepEqual(dispatched, ["play", "pause"]);
+  assert.deepEqual(playbackState, { isPlaying: false, pendingAutoplay: false });
+
+  // requestClosePartyPairing against real patchPartyRoute: wrong secret => session_gone, valid => closed + claim blocked.
+  const routeSavedSession: SavedTvPartySession = {
+    mixId: 42,
+    code: routeSession.code,
+    formattedCode: formatPartyCode(routeSession.code),
+    tvSecret: routeSession.tvSecret,
+    pairingOpenUntil: Date.now() + PARTY_PAIRING_WINDOW_MS,
+    expiresAt: Date.now() + PARTY_SESSION_TTL_MS
+  };
+  const reopenForClose = await patchPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-party-tv-secret": routeSession.tvSecret },
+      body: JSON.stringify({ action: "reopen_pairing" })
+    }),
+    paramsCtx
+  );
+  assert.equal(reopenForClose.status, 200);
+
+  const wrongSecretOutcome = await requestClosePartyPairing(
+    { ...routeSavedSession, tvSecret: "wrong-tv-secret" },
+    async (input, init) => {
+      const url = typeof input === "string" ? `http://localhost${input}` : input.toString();
+      return patchPartyRoute(new Request(url, init), paramsCtx);
+    }
+  );
+  assert.equal(wrongSecretOutcome.kind, "session_gone");
+  assert.equal(wrongSecretOutcome.clearSession, true);
+  assert.equal(wrongSecretOutcome.keepPairingOpen, false);
+
+  const validCloseOutcome = await requestClosePartyPairing(
+    routeSavedSession,
+    async (input, init) => {
+      const url = typeof input === "string" ? `http://localhost${input}` : input.toString();
+      return patchPartyRoute(new Request(url, init), paramsCtx);
+    }
+  );
+  assert.equal(validCloseOutcome.kind, "closed");
+  assert.equal(validCloseOutcome.keepPairingOpen, false);
+  assert.equal(validCloseOutcome.clearSession, false);
+  assert.equal(validCloseOutcome.nextSession.pairingOpenUntil, 0);
+  assert.equal(validCloseOutcome.warning, "");
+
+  const claimAfterClose = await claimPartyRoute(
+    new Request(`http://localhost/app/api/party/${routeSession.code}/claim`, {
+      method: "POST",
+      headers: { "x-forwarded-for": "10.0.0.14" }
+    }),
+    paramsCtx
+  );
+  assert.equal(claimAfterClose.status, 403);
 });
+
+test("resolveClosePairingOutcome and requestClosePartyPairing keep QR open with warning on failures", async () => {
+  const session: SavedTvPartySession = {
+    mixId: 42,
+    code: "ABCDEF",
+    formattedCode: "ABC-DEF",
+    tvSecret: "tv-secret",
+    pairingOpenUntil: 1_700_000_300_000,
+    expiresAt: 1_700_003_600_000
+  };
+
+  // 200 OK closes pairing cleanly.
+  const okOutcome = resolveClosePairingOutcome(session, { ok: true, status: 200 });
+  assert.equal(okOutcome.kind, "closed");
+  assert.equal(okOutcome.keepPairingOpen, false);
+  assert.equal(okOutcome.clearSession, false);
+  assert.equal(okOutcome.nextSession.pairingOpenUntil, 0);
+  assert.equal(okOutcome.warning, "");
+
+  // 404 and 401 clear the stale local session.
+  for (const status of [404, 401]) {
+    const goneOutcome = resolveClosePairingOutcome(session, { ok: false, status });
+    assert.equal(goneOutcome.kind, "session_gone");
+    assert.equal(goneOutcome.keepPairingOpen, false);
+    assert.equal(goneOutcome.clearSession, true);
+    assert.equal(goneOutcome.nextSession, null);
+    assert.equal(goneOutcome.warning, "");
+  }
+
+  // 500 with error message keeps QR open, preserves pairingOpenUntil, and warns the user.
+  const serverErr = await requestClosePartyPairing(session, async () =>
+    Response.json({ error: "Database unavailable" }, { status: 500 })
+  );
+  assert.equal(serverErr.kind, "failed");
+  assert.equal(serverErr.keepPairingOpen, true);
+  assert.equal(serverErr.clearSession, false);
+  assert.equal(serverErr.nextSession.pairingOpenUntil, session.pairingOpenUntil);
+  assert.match(serverErr.warning, /Database unavailable/);
+  assert.match(serverErr.warning, /still be active/i);
+
+  // 429 without JSON body keeps QR open with fallback warning.
+  const rateLimited = await requestClosePartyPairing(session, async () =>
+    new Response("Too Many Requests", { status: 429 })
+  );
+  assert.equal(rateLimited.kind, "failed");
+  assert.equal(rateLimited.keepPairingOpen, true);
+  assert.equal(rateLimited.clearSession, false);
+  assert.equal(rateLimited.nextSession.pairingOpenUntil, session.pairingOpenUntil);
+  assert.match(rateLimited.warning, /still be active/i);
+
+  // Network error keeps QR open with network warning.
+  const netErr = await requestClosePartyPairing(session, async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  assert.equal(netErr.kind, "failed");
+  assert.equal(netErr.keepPairingOpen, true);
+  assert.equal(netErr.clearSession, false);
+  assert.equal(netErr.nextSession.pairingOpenUntil, session.pairingOpenUntil);
+  assert.match(netErr.warning, /reach the server/i);
+  assert.match(netErr.warning, /still be active/i);
+});
+

@@ -3,6 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { mountYoutubePlayer } from "../../lib/youtube-iframe-api";
 import {
+  isAbortPlaybackError,
+  resolvePlaybackToggleIntent,
+  transitionSyncPlaybackState,
+  type SyncPlaybackState
+} from "../../lib/mix-playback-state";
+import {
   resolvePlaybackSource,
   type PlaybackSourceKind,
   type ResolvedPlaybackSource,
@@ -111,14 +117,25 @@ export function useMixPlayback({
     const position = playableQueue.findIndex((item) => item.trackIndex === initialTrackIndex);
     return position < 0 && fallbackToFirstPlayable ? 0 : position;
   });
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [isPlaying, setIsPlayingState] = useState(false);
   const [playerReady, setPlayerReady] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<MixPlaybackError | null>(null);
   const [audioElement, setAudioElement] = useState<HTMLAudioElement | null>(null);
 
-  const pendingAutoplayRef = useRef(false);
+  const syncPlaybackRef = useRef<SyncPlaybackState>({
+    isPlaying: false,
+    pendingAutoplay: false
+  });
+  const setIsPlaying = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(syncPlaybackRef.current.isPlaying) : next;
+    syncPlaybackRef.current = {
+      isPlaying: resolved,
+      pendingAutoplay: resolved ? false : syncPlaybackRef.current.pendingAutoplay
+    };
+    setIsPlayingState(resolved);
+  }, []);
   const ytPlayerRef = useRef<MixYtPlayer | null>(null);
   const loadedVideoIdRef = useRef<string>("");
   const pendingYoutubeRef = useRef<{ videoId: string; autoplay: boolean } | null>(null);
@@ -148,10 +165,10 @@ export function useMixPlayback({
   currentItemRef.current = currentItem;
 
   const resetPlayback = useCallback(() => {
-    pendingAutoplayRef.current = false;
+    syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "reset").next;
     pendingYoutubeRef.current = null;
     setQueuePosition(0);
-    setIsPlaying(false);
+    setIsPlayingState(false);
     setPlayerReady(false);
     setCurrentTime(0);
     setDuration(0);
@@ -192,8 +209,11 @@ export function useMixPlayback({
       const pos = queuePositionRef.current;
       const list = playableQueueRef.current;
       if (pos >= list.length - 1) {
-        pendingAutoplayRef.current = false;
-        setIsPlaying(false);
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "queue_ended"
+        ).next;
+        setIsPlayingState(false);
         return;
       }
       const nextPos = pos + 1;
@@ -205,15 +225,21 @@ export function useMixPlayback({
       setDuration(0);
 
       if (!options?.keepAudioRunning) {
-        setIsPlaying(false);
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "queue_autoplay"
+        ).next;
+        setIsPlayingState(false);
         setPlayerReady(nextItem?.source.kind === "iframe" || nextItem?.source.kind === "livepeer");
         if (audioRef.current && nextItem?.source.kind !== "pinata") {
           audioRef.current.pause();
         }
-        pendingAutoplayRef.current = true;
       } else {
         setPlayerReady(true);
-        pendingAutoplayRef.current = false;
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "play"
+        ).next;
       }
       setQueuePosition(nextPos);
     },
@@ -246,14 +272,17 @@ export function useMixPlayback({
     queuePositionRef.current = prevPos;
     currentItemRef.current = prevItem;
     setError(null);
-    setIsPlaying(false);
+    syncPlaybackRef.current = transitionSyncPlaybackState(
+      syncPlaybackRef.current,
+      "queue_autoplay"
+    ).next;
+    setIsPlayingState(false);
     setCurrentTime(0);
     setDuration(0);
     if (audioRef.current && prevItem?.source.kind !== "pinata") {
       audioRef.current.pause();
     }
     setPlayerReady(prevItem?.source.kind === "iframe" || prevItem?.source.kind === "livepeer");
-    pendingAutoplayRef.current = true;
     setQueuePosition(prevPos);
   }, []);
 
@@ -280,7 +309,7 @@ export function useMixPlayback({
 
     const onPlay = () => {
       const active = currentItemRef.current;
-      if (!active || active.source.kind !== "pinata") return;
+      if (!active || active.source.kind !== "pinata" || audio.paused) return;
       setIsPlaying(true);
       setError(null);
       notifyTrackPlaying(active.trackIndex);
@@ -305,7 +334,11 @@ export function useMixPlayback({
       const pos = queuePositionRef.current;
       const list = playableQueueRef.current;
       if (pos >= list.length - 1) {
-        setIsPlaying(false);
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "queue_ended"
+        ).next;
+        setIsPlayingState(false);
         setCurrentTime(0);
         onLastTrackEndedRef.current?.();
         return;
@@ -319,8 +352,17 @@ export function useMixPlayback({
         audioSourceKeyRef.current = nextKey;
         audio.src = nextUrl;
         audio.load();
-        void audio.play().catch(() => {
-          setIsPlaying(false);
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "play"
+        ).next;
+        void audio.play().catch((err) => {
+          if (!syncPlaybackRef.current.isPlaying || isAbortPlaybackError(err)) return;
+          syncPlaybackRef.current = transitionSyncPlaybackState(
+            syncPlaybackRef.current,
+            "reset"
+          ).next;
+          setIsPlayingState(false);
           setError({
             title: nextItem.track.title,
             artist: nextItem.track.artist,
@@ -331,7 +373,11 @@ export function useMixPlayback({
         return;
       }
 
-      setIsPlaying(false);
+      syncPlaybackRef.current = transitionSyncPlaybackState(
+        syncPlaybackRef.current,
+        "queue_autoplay"
+      ).next;
+      setIsPlayingState(false);
       advanceQueue();
     };
     const onError = () => {
@@ -343,7 +389,8 @@ export function useMixPlayback({
         artist: active.track.artist,
         message: "Could not play hosted audio for this track."
       });
-      setIsPlaying(false);
+      syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "reset").next;
+      setIsPlayingState(false);
     };
 
     audio.addEventListener("play", onPlay);
@@ -369,7 +416,7 @@ export function useMixPlayback({
       audioSourceKeyRef.current = "";
       setAudioElement(null);
     };
-  }, [advanceQueue, notifyTrackPlaying]);
+  }, [advanceQueue, notifyTrackPlaying, setIsPlaying]);
 
   // Mount ONE persistent YT.Player per (mixId, ytElementId) so browser autoplay permission
   // stays granted across back-to-back tracks and remote commands.
@@ -387,7 +434,7 @@ export function useMixPlayback({
     const reportError = (message: string) => {
       if (cancelled) return;
       const active = currentItemRef.current;
-      pendingAutoplayRef.current = false;
+      syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "reset").next;
       setError({
         title: active?.track.title ?? "",
         artist: active?.track.artist ?? "",
@@ -395,7 +442,7 @@ export function useMixPlayback({
         videoId: active?.source.youtubeVideoId,
         message
       });
-      setIsPlaying(false);
+      setIsPlayingState(false);
     };
 
     const unmount = mountYoutubePlayer(
@@ -413,23 +460,41 @@ export function useMixPlayback({
           if (pending) {
             if (loadedVideoIdRef.current !== pending.videoId) {
               loadedVideoIdRef.current = pending.videoId;
-              if (pending.autoplay) player.loadVideoById?.(pending.videoId);
-              else player.cueVideoById?.(pending.videoId);
+              if (pending.autoplay) {
+                syncPlaybackRef.current = transitionSyncPlaybackState(
+                  syncPlaybackRef.current,
+                  "play"
+                ).next;
+                player.loadVideoById?.(pending.videoId);
+              } else {
+                player.cueVideoById?.(pending.videoId);
+              }
             } else if (pending.autoplay) {
+              syncPlaybackRef.current = transitionSyncPlaybackState(
+                syncPlaybackRef.current,
+                "play"
+              ).next;
               player.playVideo?.();
             }
           } else if (currentItemRef.current?.source.kind === "youtube") {
             const activeVideoId = currentItemRef.current.source.youtubeVideoId ?? "";
+            const shouldAutoplay = syncPlaybackRef.current.pendingAutoplay;
             if (activeVideoId && loadedVideoIdRef.current !== activeVideoId) {
               loadedVideoIdRef.current = activeVideoId;
-              if (pendingAutoplayRef.current) {
-                pendingAutoplayRef.current = false;
+              if (shouldAutoplay) {
+                syncPlaybackRef.current = transitionSyncPlaybackState(
+                  syncPlaybackRef.current,
+                  "play"
+                ).next;
                 player.loadVideoById?.(activeVideoId);
               } else {
                 player.cueVideoById?.(activeVideoId);
               }
-            } else if (pendingAutoplayRef.current) {
-              pendingAutoplayRef.current = false;
+            } else if (shouldAutoplay) {
+              syncPlaybackRef.current = transitionSyncPlaybackState(
+                syncPlaybackRef.current,
+                "play"
+              ).next;
               player.playVideo?.();
             }
           }
@@ -452,7 +517,11 @@ export function useMixPlayback({
             setError(null);
             notifyTrackPlaying(active.trackIndex);
           } else if (data === state.ENDED) {
-            setIsPlaying(false);
+            syncPlaybackRef.current = transitionSyncPlaybackState(
+              syncPlaybackRef.current,
+              "queue_ended"
+            ).next;
+            setIsPlayingState(false);
             if (queuePositionRef.current >= playableQueueRef.current.length - 1) {
               onLastTrackEndedRef.current?.();
             }
@@ -489,6 +558,7 @@ export function useMixPlayback({
     mixId,
     mixTitle,
     notifyTrackPlaying,
+    setIsPlaying,
     ytElementId
   ]);
 
@@ -514,9 +584,18 @@ export function useMixPlayback({
       }
       setPlayerReady(true);
       setError(null);
-      if (pendingAutoplayRef.current) {
-        pendingAutoplayRef.current = false;
-        void audio.play().catch(() => {
+      if (syncPlaybackRef.current.pendingAutoplay) {
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "play"
+        ).next;
+        void audio.play().catch((err) => {
+          if (!syncPlaybackRef.current.isPlaying || isAbortPlaybackError(err)) return;
+          syncPlaybackRef.current = transitionSyncPlaybackState(
+            syncPlaybackRef.current,
+            "reset"
+          ).next;
+          setIsPlayingState(false);
           setError({
             title: currentItem.track.title,
             artist: currentItem.track.artist,
@@ -532,15 +611,25 @@ export function useMixPlayback({
     if (currentSource.kind === "youtube") {
       const videoId = currentSource.youtubeVideoId;
       if (!videoId) return;
-      const autoplay = pendingAutoplayRef.current;
+      const autoplay = syncPlaybackRef.current.pendingAutoplay;
       const player = ytPlayerRef.current;
       if (player) {
-        pendingAutoplayRef.current = false;
         if (loadedVideoIdRef.current !== videoId) {
           loadedVideoIdRef.current = videoId;
-          if (autoplay) player.loadVideoById?.(videoId);
-          else player.cueVideoById?.(videoId);
+          if (autoplay) {
+            syncPlaybackRef.current = transitionSyncPlaybackState(
+              syncPlaybackRef.current,
+              "play"
+            ).next;
+            player.loadVideoById?.(videoId);
+          } else {
+            player.cueVideoById?.(videoId);
+          }
         } else if (autoplay) {
+          syncPlaybackRef.current = transitionSyncPlaybackState(
+            syncPlaybackRef.current,
+            "play"
+          ).next;
           player.playVideo?.();
         }
         setPlayerReady(true);
@@ -556,8 +645,16 @@ export function useMixPlayback({
     if (currentSource.kind === "iframe" || currentSource.kind === "livepeer") {
       setPlayerReady(true);
       setError(null);
+      if (currentSource.kind === "livepeer" && syncPlaybackRef.current.pendingAutoplay) {
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "play"
+        ).next;
+        setIsPlayingState(true);
+        notifyTrackPlaying(currentItem.trackIndex);
+      }
     }
-  }, [currentItem, currentSource, enabled]);
+  }, [currentItem, currentSource, enabled, notifyTrackPlaying]);
 
   // Poll YouTube progress while playing.
   useEffect(() => {
@@ -582,10 +679,13 @@ export function useMixPlayback({
       const videoId = activeSource.youtubeVideoId ?? "";
       const player = ytPlayerRef.current;
       if (!player?.playVideo) {
-        pendingAutoplayRef.current = true;
+        syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "play", {
+          deferredAutoplay: true
+        }).next;
         if (videoId) pendingYoutubeRef.current = { videoId, autoplay: true };
         return;
       }
+      syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "play").next;
       setError(null);
       if (videoId && loadedVideoIdRef.current !== videoId) {
         loadedVideoIdRef.current = videoId;
@@ -601,6 +701,11 @@ export function useMixPlayback({
       const audio = audioRef.current;
       const audioUrl = pinataUrlForItem(activeItem);
       if (!audio || !audioUrl) {
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "reset"
+        ).next;
+        setIsPlayingState(false);
         setError({
           title: activeItem.track.title,
           artist: activeItem.track.artist,
@@ -614,7 +719,14 @@ export function useMixPlayback({
         audio.src = audioUrl;
         audio.load();
       }
-      void audio.play().catch(() => {
+      syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "play").next;
+      void audio.play().catch((err) => {
+        if (!syncPlaybackRef.current.isPlaying || isAbortPlaybackError(err)) return;
+        syncPlaybackRef.current = transitionSyncPlaybackState(
+          syncPlaybackRef.current,
+          "reset"
+        ).next;
+        setIsPlayingState(false);
         setError({
           title: activeItem.track.title,
           artist: activeItem.track.artist,
@@ -625,37 +737,38 @@ export function useMixPlayback({
     }
 
     if (activeSource.kind === "livepeer") {
-      setIsPlaying(true);
+      syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "play").next;
+      setIsPlayingState(true);
       notifyTrackPlaying(activeItem.trackIndex);
     }
   }, [notifyTrackPlaying]);
 
   useEffect(() => {
-    if (!playerReady || !pendingAutoplayRef.current) return;
-    pendingAutoplayRef.current = false;
+    if (!playerReady || !syncPlaybackRef.current.pendingAutoplay) return;
+    syncPlaybackRef.current = {
+      ...syncPlaybackRef.current,
+      pendingAutoplay: false
+    };
     play();
   }, [playerReady, play]);
 
   const pause = useCallback(() => {
-    pendingAutoplayRef.current = false;
-    const activeSource = currentItemRef.current?.source ?? null;
-    if (activeSource?.kind === "youtube") {
-      ytPlayerRef.current?.pauseVideo?.();
-      return;
+    syncPlaybackRef.current = transitionSyncPlaybackState(syncPlaybackRef.current, "pause").next;
+    if (pendingYoutubeRef.current) {
+      pendingYoutubeRef.current = { ...pendingYoutubeRef.current, autoplay: false };
     }
-    if (activeSource?.kind === "pinata") {
-      audioRef.current?.pause();
-      return;
-    }
-    if (activeSource?.kind === "livepeer") {
-      setIsPlaying(false);
-    }
+    setIsPlayingState(false);
+    ytPlayerRef.current?.pauseVideo?.();
+    audioRef.current?.pause();
   }, []);
 
   const togglePlay = useCallback(() => {
-    if (isPlaying) pause();
-    else play();
-  }, [isPlaying, pause, play]);
+    if (resolvePlaybackToggleIntent(syncPlaybackRef.current) === "pause") {
+      pause();
+    } else {
+      play();
+    }
+  }, [pause, play]);
 
   const playTrack = useCallback(
     (trackIndex: number) => {
@@ -671,11 +784,14 @@ export function useMixPlayback({
       queuePositionRef.current = position;
       currentItemRef.current = target;
       setError(null);
-      setIsPlaying(false);
+      syncPlaybackRef.current = transitionSyncPlaybackState(
+        syncPlaybackRef.current,
+        "queue_autoplay"
+      ).next;
+      setIsPlayingState(false);
       setCurrentTime(0);
       setDuration(0);
       setPlayerReady(target?.source.kind === "iframe" || target?.source.kind === "livepeer");
-      pendingAutoplayRef.current = true;
       setQueuePosition(position);
     },
     [pause, play]

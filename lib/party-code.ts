@@ -89,3 +89,97 @@ export function shouldClosePairingAfterSync(
 ): boolean {
   return pairingOpen && pairingOpenUntil <= now;
 }
+
+export type ClosePairingOutcome =
+  | {
+      kind: "closed";
+      keepPairingOpen: false;
+      clearSession: false;
+      nextSession: SavedTvPartySession;
+      warning: "";
+    }
+  | {
+      kind: "session_gone";
+      keepPairingOpen: false;
+      clearSession: true;
+      nextSession: null;
+      warning: "";
+    }
+  | {
+      kind: "failed";
+      keepPairingOpen: true;
+      clearSession: false;
+      nextSession: SavedTvPartySession;
+      warning: string;
+    };
+
+export function resolveClosePairingOutcome(
+  session: SavedTvPartySession,
+  response: { ok: boolean; status: number; errorMessage?: string } | { networkError: true }
+): ClosePairingOutcome {
+  if ("networkError" in response) {
+    return {
+      kind: "failed",
+      keepPairingOpen: true,
+      clearSession: false,
+      nextSession: session,
+      warning:
+        "Could not reach the server to close pairing. The pairing code may still be active — try again."
+    };
+  }
+  if (response.status === 404 || response.status === 401) {
+    return {
+      kind: "session_gone",
+      keepPairingOpen: false,
+      clearSession: true,
+      nextSession: null,
+      warning: ""
+    };
+  }
+  if (!response.ok) {
+    const detail = response.errorMessage?.trim();
+    return {
+      kind: "failed",
+      keepPairingOpen: true,
+      clearSession: false,
+      nextSession: session,
+      warning: detail
+        ? `Could not close pairing (${detail}). The pairing code may still be active — try again.`
+        : "Could not close pairing on the server. The pairing code may still be active — try again."
+    };
+  }
+  return {
+    kind: "closed",
+    keepPairingOpen: false,
+    clearSession: false,
+    nextSession: { ...session, pairingOpenUntil: 0 },
+    warning: ""
+  };
+}
+
+export async function requestClosePartyPairing(
+  session: SavedTvPartySession,
+  fetchImpl: typeof fetch = fetch
+): Promise<ClosePairingOutcome> {
+  try {
+    const res = await fetchImpl(`/app/api/party/${encodeURIComponent(session.code)}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Party-Tv-Secret": session.tvSecret
+      },
+      body: JSON.stringify({ action: "close_pairing" }),
+      keepalive: true
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: unknown };
+    const errorMessage = typeof data.error === "string" ? data.error : undefined;
+    return resolveClosePairingOutcome(session, {
+      ok: res.ok,
+      status: res.status,
+      errorMessage
+    });
+  } catch {
+    return resolveClosePairingOutcome(session, { networkError: true });
+  }
+}
+
