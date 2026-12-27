@@ -504,6 +504,7 @@ export default function PartyTvDeck({
         pairingOpenRef.current = false;
         setPairingOpen(false);
         setPairingWarning("");
+        setPairingNotice("");
         return;
       }
       if (!response.ok) return;
@@ -539,8 +540,8 @@ export default function PartyTvDeck({
           pairingOpenRef.current = false;
           setPairingOpen(false);
           setPairingWarning("");
-        }
-        if (uiUpdate.notice) {
+          setPairingNotice(uiUpdate.notice);
+        } else if (uiUpdate.notice) {
           setPairingNotice(uiUpdate.notice);
         }
       }
