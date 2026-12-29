@@ -1,5 +1,6 @@
 import { createPublicClient, erc20Abi, fallback, formatUnits, getAddress, http } from "viem";
 import { getCurrentCreator } from "../../../../lib/auth";
+import { getServerAlchemyUpstreamHeaders } from "../../../../lib/alchemy-server";
 import { chain, chainId, getAlchemyRpcUrl } from "../../../../lib/chain";
 import { token, usdc } from "../../../../lib/crtvai";
 import { rateLimitHit } from "../../../../lib/rate-limit";
@@ -14,10 +15,16 @@ export async function GET() {
 
   const address = getAddress(creator.walletAddress);
   const endpoints = [...new Set([getAlchemyRpcUrl(), chain.rpcUrls.default.http[0]])];
+  const upstreamHeaders = getServerAlchemyUpstreamHeaders();
   const client = createPublicClient({
     chain,
     transport: fallback(endpoints.map(url => http(url, {
-      retryCount: 0, timeout: 5000, fetchOptions: { cache: "no-store" }
+      retryCount: 0,
+      timeout: 5000,
+      fetchOptions: {
+        cache: "no-store",
+        ...(url.includes(".g.alchemy.com") ? { headers: upstreamHeaders } : {})
+      }
     })), { retryCount: 1 })
   });
   try {

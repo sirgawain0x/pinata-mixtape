@@ -1,5 +1,9 @@
 import { PrivyClient, type User } from "@privy-io/server-auth";
 import { createPublicClient, getAddress, http, isAddress, type Address } from "viem";
+import {
+  getServerAlchemyUpstreamHeaders,
+  resolveServerAlchemySmartAccount
+} from "./alchemy-server";
 import { chain, getAlchemyRpcUrl } from "./chain";
 
 const OWNER_ABI = [
@@ -54,18 +58,36 @@ export function getLinkedEthereumAddresses(user: User): Set<string> {
   return addresses;
 }
 
-/** Confirm a smart account is owned by the Privy-linked signer (Light Account `owner()`). */
+/**
+ * Confirm a smart account is owned by the Privy-linked signer.
+ * Checks Alchemy ModularAccountV2 (`sma-b`) derivation first (works for both
+ * counterfactual and deployed accounts), then falls back to legacy LightAccount `owner()`.
+ */
 export async function assertWalletOwnedBySigner(
   walletAddress: Address,
-  signerAddress: Address
+  signerAddress: Address,
+  request?: Request
 ): Promise<void> {
   const wallet = getAddress(walletAddress);
   const signer = getAddress(signerAddress);
   if (wallet.toLowerCase() === signer.toLowerCase()) return;
 
+  const alchemySmartAccount = await resolveServerAlchemySmartAccount(signer, request);
+  if (alchemySmartAccount && getAddress(alchemySmartAccount).toLowerCase() === wallet.toLowerCase()) {
+    return;
+  }
+
+  const rpcUrl = getAlchemyRpcUrl();
   const client = createPublicClient({
     chain,
-    transport: http(getAlchemyRpcUrl())
+    transport: http(rpcUrl, {
+      fetchOptions: {
+        cache: "no-store",
+        ...(rpcUrl.includes(".g.alchemy.com")
+          ? { headers: getServerAlchemyUpstreamHeaders(request) }
+          : {})
+      }
+    })
   });
 
   const bytecode = await client.getBytecode({ address: wallet });

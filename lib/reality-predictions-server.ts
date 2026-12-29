@@ -9,7 +9,7 @@ import {
   type Hex,
 } from "viem";
 import { base } from "viem/chains";
-import { getServerAlchemyRpcUrl } from "./alchemy-server";
+import { getServerAlchemyRpcUrl, getServerAlchemyUpstreamHeaders } from "./alchemy-server";
 import {
   buildCreativeTvQuestionUrl,
   buildRealityDappQuestionUrl,
@@ -34,7 +34,16 @@ function createBasePublicClient() {
   const rpcUrl = getServerAlchemyRpcUrl();
   return createPublicClient({
     chain: base,
-    transport: http(rpcUrl, { timeout: 15_000, retryCount: 1 }),
+    transport: http(rpcUrl, {
+      timeout: 15_000,
+      retryCount: 1,
+      fetchOptions: {
+        cache: "no-store",
+        ...(rpcUrl.includes(".g.alchemy.com")
+          ? { headers: getServerAlchemyUpstreamHeaders() }
+          : {})
+      }
+    })
   });
 }
 

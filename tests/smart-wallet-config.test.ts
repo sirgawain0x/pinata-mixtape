@@ -7,8 +7,10 @@ import {
   extractAlchemyKeyFromRpcUrl,
   getServerAlchemyApiKey,
   getServerAlchemyRpcUrl,
+  getServerAlchemyUpstreamHeaders,
   isSameOriginBrowserRequest,
   PUBLIC_RPC_ALLOWED_METHODS,
+  resolveServerAlchemySmartAccount,
   validateJsonRpcMethods,
   WALLET_API_ALLOWED_METHODS
 } from "../lib/alchemy-server";
@@ -197,4 +199,99 @@ test("no NEXT_PUBLIC_ALCHEMY_API_KEY references remain in app/ or lib/", () => {
   assert.match(smartWalletSrc, /ALCHEMY_WALLET_PROXY_PATH/);
   assert.match(smartWalletSrc, /creationHint:\s*\{\s*accountType:\s*"sma-b"\s*\}/);
   assert.equal(smartWalletSrc.includes("ALCHEMY_API_KEY"), false);
+});
+
+test("getServerAlchemyUpstreamHeaders forwards validated origin, env override, and siteOrigin fallback", () => {
+  const prevAllowed = process.env.ALCHEMY_ALLOWED_ORIGIN;
+  const prevSite = process.env.NEXT_PUBLIC_SITE_URL;
+  try {
+    delete process.env.ALCHEMY_ALLOWED_ORIGIN;
+    process.env.NEXT_PUBLIC_SITE_URL = "https://mixtape.creativeplatform.xyz";
+
+    const sameOriginReq = new Request("https://mixtape.creativeplatform.xyz/app/api/alchemy/rpc", {
+      method: "POST",
+      headers: {
+        host: "mixtape.creativeplatform.xyz",
+        origin: "https://mixtape.creativeplatform.xyz",
+        "sec-fetch-site": "same-origin"
+      }
+    });
+    assert.deepEqual(getServerAlchemyUpstreamHeaders(sameOriginReq), {
+      Origin: "https://mixtape.creativeplatform.xyz",
+      Referer: "https://mixtape.creativeplatform.xyz/"
+    });
+
+    assert.deepEqual(getServerAlchemyUpstreamHeaders(), {
+      Origin: "https://mixtape.creativeplatform.xyz",
+      Referer: "https://mixtape.creativeplatform.xyz/"
+    });
+
+    process.env.ALCHEMY_ALLOWED_ORIGIN = "https://air.creativeplatform.xyz";
+    assert.deepEqual(getServerAlchemyUpstreamHeaders(sameOriginReq), {
+      Origin: "https://air.creativeplatform.xyz",
+      Referer: "https://air.creativeplatform.xyz/"
+    });
+  } finally {
+    if (prevAllowed === undefined) delete process.env.ALCHEMY_ALLOWED_ORIGIN;
+    else process.env.ALCHEMY_ALLOWED_ORIGIN = prevAllowed;
+    if (prevSite === undefined) delete process.env.NEXT_PUBLIC_SITE_URL;
+    else process.env.NEXT_PUBLIC_SITE_URL = prevSite;
+  }
+});
+
+test("resolveServerAlchemySmartAccount requests sma-b account with Origin/Referer and Bearer auth", async () => {
+  const prevKey = process.env.ALCHEMY_API_KEY;
+  const prevFetch = globalThis.fetch;
+  const signer = "0x1111111111111111111111111111111111111111";
+  const expectedSca = "0x2222222222222222222222222222222222222222";
+  let capturedUrl = "";
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: { method?: string; params?: Array<Record<string, unknown>> } = {};
+
+  process.env.ALCHEMY_API_KEY = "test-server-key";
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+    capturedBody = JSON.parse(String(init?.body ?? "{}"));
+    return new Response(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { accountAddress: expectedSca } }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const req = new Request("https://mixtape.creativeplatform.xyz/app/api/auth/session", {
+      method: "POST",
+      headers: {
+        host: "mixtape.creativeplatform.xyz",
+        origin: "https://mixtape.creativeplatform.xyz"
+      }
+    });
+    const resolved = await resolveServerAlchemySmartAccount(signer, req);
+    assert.equal(resolved, expectedSca);
+    assert.equal(capturedUrl, "https://api.g.alchemy.com/v2");
+    assert.equal(capturedHeaders.Authorization, "Bearer test-server-key");
+    assert.equal(capturedHeaders.Origin, "https://mixtape.creativeplatform.xyz");
+    assert.equal(capturedHeaders.Referer, "https://mixtape.creativeplatform.xyz/");
+    assert.equal(capturedBody.method, "wallet_requestAccount");
+    assert.deepEqual(capturedBody.params?.[0], {
+      signerAddress: signer,
+      creationHint: { accountType: "sma-b" }
+    });
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevKey === undefined) delete process.env.ALCHEMY_API_KEY;
+    else process.env.ALCHEMY_API_KEY = prevKey;
+  }
+});
+
+test("SignInButton displays only the resolved Alchemy Smart Wallet without EOA fallback", () => {
+  const signInSrc = fs.readFileSync(
+    path.join(process.cwd(), "app", "components", "SignInButton.tsx"),
+    "utf8"
+  );
+  assert.match(signInSrc, /const displayAddress = smartAccountAddress;/);
+  assert.equal(signInSrc.includes("postSession(signerAddress)"), false);
+  assert.equal(signInSrc.includes("user?.wallet?.address"), false);
+  assert.match(signInSrc, /Smart Wallet/);
 });

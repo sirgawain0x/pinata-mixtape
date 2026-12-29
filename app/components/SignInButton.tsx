@@ -47,9 +47,8 @@ export function SignInButton({
   const { wallets } = useWallets();
   const lensSession = useLensSession();
   const [startupTimedOut, setStartupTimedOut] = useState(false);
-  const [smartAccountAddress, setSmartAccountAddress] = useState<string | null>(
-    initialCreator?.address ?? null
-  );
+  const [smartAccountAddress, setSmartAccountAddress] = useState<string | null>(null);
+  const [smartWalletError, setSmartWalletError] = useState<string | null>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [panel, setPanel] = useState<"menu" | "metoken">("menu");
   const [meTokenInput, setMeTokenInput] = useState("");
@@ -113,11 +112,8 @@ export function SignInButton({
     return embedded ?? active ?? null;
   }, [wallets]);
 
-  const displayAddress =
-    smartAccountAddress ??
-    signerWallet?.address ??
-    user?.wallet?.address ??
-    null;
+  const displayAddress = smartAccountAddress;
+  const resolvedForSignerRef = useRef<string | null>(null);
 
   const { mutate: resolveSmartWallet, isPending } = useMutation({
     mutationFn: async () => {
@@ -126,10 +122,18 @@ export function SignInButton({
       return resolveSmartAccountAddress(signerWallet, { accessToken });
     },
     onSuccess: (address) => {
-      setSmartAccountAddress(address);
+      if (address && isAddress(address)) {
+        setSmartAccountAddress(address);
+        setSmartWalletError(null);
+      } else {
+        setSmartAccountAddress(null);
+        setSmartWalletError("Could not load your Alchemy Smart Wallet.");
+      }
     },
     onError: (err) => {
       console.error("Smart wallet resolution failed:", err);
+      setSmartAccountAddress(null);
+      setSmartWalletError("Could not load your Alchemy Smart Wallet. Try retrying.");
     }
   });
 
@@ -139,25 +143,20 @@ export function SignInButton({
       const accessToken = await getAccessToken();
       if (!accessToken) return;
 
-      const postSession = async (address: string) =>
-        fetch(`${APP_BASE}/api/auth/session`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({ walletAddress: address, signerAddress })
-        });
+      const response = await fetch(`${APP_BASE}/api/auth/session`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ walletAddress, signerAddress })
+      });
 
-      let response = await postSession(walletAddress);
-      if (!response.ok && walletAddress.toLowerCase() !== signerAddress.toLowerCase()) {
-        // Undeployed smart accounts can't prove owner() yet — fall back to linked signer.
-        response = await postSession(signerAddress);
-      }
       if (!response.ok) {
         const data = (await response.json().catch(() => null)) as { error?: string } | null;
         console.error("Session sync failed:", data?.error || response.status);
         setSessionReady(false);
+        setSmartWalletError(data?.error || "Could not sync Smart Wallet session.");
         onChange?.({
           address: walletAddress,
           authenticated: true,
@@ -171,6 +170,7 @@ export function SignInButton({
       const sessionAddress = data.creator?.walletAddress || walletAddress;
       sessionAddressRef.current = sessionAddress.toLowerCase();
       setSessionReady(true);
+      setSmartWalletError(null);
       if (data.creator?.meTokenAddress) {
         setMeTokenSaved(data.creator.meTokenAddress);
         setMeTokenInput(data.creator.meTokenAddress);
@@ -185,6 +185,12 @@ export function SignInButton({
   );
 
   useEffect(() => {
+    const nextSigner = signerWallet?.address?.toLowerCase() ?? null;
+    if (resolvedForSignerRef.current !== nextSigner) {
+      resolvedForSignerRef.current = nextSigner;
+      setSmartAccountAddress(null);
+      setSmartWalletError(null);
+    }
     if (signerWallet && authenticated) {
       resolveSmartWallet();
     }
@@ -195,6 +201,9 @@ export function SignInButton({
     if (!authenticated) {
       onChange?.(null);
       setSessionReady(false);
+      setSmartAccountAddress(null);
+      setSmartWalletError(null);
+      resolvedForSignerRef.current = null;
       sessionAddressRef.current = null;
       return;
     }
@@ -206,12 +215,16 @@ export function SignInButton({
   }, [ready, authenticated, displayAddress, onChange, sessionReady]);
 
   useEffect(() => {
-    if (!authenticated || !signerWallet?.address || !isAddress(signerWallet.address)) return;
-    const walletAddress =
-      smartAccountAddress && isAddress(smartAccountAddress)
-        ? smartAccountAddress
-        : signerWallet.address;
-    void syncSession(walletAddress, signerWallet.address);
+    if (
+      !authenticated ||
+      !signerWallet?.address ||
+      !isAddress(signerWallet.address) ||
+      !smartAccountAddress ||
+      !isAddress(smartAccountAddress)
+    ) {
+      return;
+    }
+    void syncSession(smartAccountAddress, signerWallet.address);
   }, [authenticated, smartAccountAddress, signerWallet, syncSession]);
 
   useEffect(() => {
@@ -254,6 +267,8 @@ export function SignInButton({
     await fetch(`${APP_BASE}/api/auth/session`, { method: "DELETE" }).catch(() => null);
     await logout();
     setSmartAccountAddress(null);
+    setSmartWalletError(null);
+    resolvedForSignerRef.current = null;
     setIsOpen(false);
     setPanel("menu");
     setSessionReady(false);
@@ -338,7 +353,11 @@ export function SignInButton({
           aria-controls="account-drawer"
           aria-label={displayAddress ? `My Account ${short}` : "My Account"}
         >
-          {isPending && !displayAddress ? "Connecting…" : short}
+          {displayAddress
+            ? short
+            : isPending || !smartWalletError
+              ? "Connecting…"
+              : "Retry Wallet"}
         </button>
         {passkeyLinkStatus && !drawerVisible ? (
           <p className="account-metoken-status account-link-status" role="status">
@@ -379,21 +398,56 @@ export function SignInButton({
               {panel === "menu" ? (
                 <>
                   <div className="account-menu-header">
-                    <span className="account-menu-label">Wallet</span>
-                    <button
-                      type="button"
-                      className="account-menu-address"
-                      onClick={() => void handleCopy()}
-                      title={displayAddress || undefined}
-                    >
-                      {displayAddress || "Resolving smart wallet…"}
-                      {copied ? <em>Copied</em> : null}
-                    </button>
+                    <span className="account-menu-label">Smart Wallet</span>
+                    {displayAddress ? (
+                      <button
+                        type="button"
+                        className="account-menu-address"
+                        onClick={() => void handleCopy()}
+                        title={displayAddress}
+                      >
+                        {displayAddress}
+                        {copied ? <em>Copied</em> : null}
+                      </button>
+                    ) : (
+                      <p className="account-metoken-status">
+                        {smartWalletError || "Resolving Alchemy Smart Wallet…"}
+                      </p>
+                    )}
+                    {!displayAddress && smartWalletError ? (
+                      <button
+                        type="button"
+                        className="account-menu-item"
+                        disabled={isPending}
+                        onClick={() => {
+                          setSmartWalletError(null);
+                          resolveSmartWallet();
+                        }}
+                      >
+                        {isPending ? "Retrying…" : "Retry Smart Wallet"}
+                      </button>
+                    ) : null}
                     {sessionReady && displayAddress ? <WalletBalances address={displayAddress} /> : null}
                   </div>
                   <div className="account-menu-actions">
                     {!sessionReady ? (
-                      <p className="account-metoken-help">Finishing sign-in…</p>
+                      <>
+                        <p className="account-metoken-help">
+                          {smartWalletError || "Finishing Smart Wallet sign-in…"}
+                        </p>
+                        {displayAddress && smartWalletError && signerWallet?.address ? (
+                          <button
+                            type="button"
+                            className="account-menu-item"
+                            onClick={() => {
+                              setSmartWalletError(null);
+                              void syncSession(displayAddress, signerWallet.address);
+                            }}
+                          >
+                            Retry session sync
+                          </button>
+                        ) : null}
+                      </>
                     ) : null}
                     {sessionReady && onNewTape ? (
                       <button

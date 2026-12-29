@@ -2,6 +2,7 @@ import { getCurrentCreator } from "../../../../lib/auth";
 import {
   ALCHEMY_WALLET_API_URL,
   getServerAlchemyApiKey,
+  getServerAlchemyUpstreamHeaders,
   validateJsonRpcMethods,
   WALLET_API_ALLOWED_METHODS
 } from "../../../../lib/alchemy-server";
@@ -82,7 +83,8 @@ export async function POST(request: Request) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
+        Authorization: `Bearer ${apiKey}`,
+        ...getServerAlchemyUpstreamHeaders(request)
       },
       body: rawBody,
       cache: "no-store",
@@ -100,8 +102,21 @@ export async function POST(request: Request) {
 
   const text = await upstream.text();
   if (!upstream.ok) {
+    let errorCode: number | undefined;
+    let errorMessage: string | undefined;
+    try {
+      const parsed = JSON.parse(text) as { error?: { code?: number; message?: string } };
+      errorCode = parsed?.error?.code;
+      if (typeof parsed?.error?.message === "string") {
+        errorMessage = parsed.error.message.slice(0, 120);
+      }
+    } catch {
+      // non-JSON upstream error body
+    }
     console.error("[alchemy-wallet-proxy] upstream error", {
-      status: upstream.status
+      status: upstream.status,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorMessage ? { errorMessage } : {})
     });
   }
 

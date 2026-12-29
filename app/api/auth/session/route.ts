@@ -59,7 +59,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    await assertWalletOwnedBySigner(getAddress(walletAddress), getAddress(signerAddress));
+    await assertWalletOwnedBySigner(getAddress(walletAddress), getAddress(signerAddress), request);
   } catch (error) {
     const status = (error as Error & { status?: number }).status ?? 403;
     return jsonError((error as Error).message || "Wallet ownership check failed.", status);

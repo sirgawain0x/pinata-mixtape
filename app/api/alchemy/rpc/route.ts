@@ -1,5 +1,6 @@
 import {
   getServerAlchemyRpcUrl,
+  getServerAlchemyUpstreamHeaders,
   isSameOriginBrowserRequest,
   PUBLIC_RPC_ALLOWED_METHODS,
   validateJsonRpcMethods
@@ -50,7 +51,8 @@ export async function POST(request: Request) {
     upstream = await fetch(getServerAlchemyRpcUrl(), {
       method: "POST",
       headers: {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        ...getServerAlchemyUpstreamHeaders(request)
       },
       body: rawBody,
       cache: "no-store",
