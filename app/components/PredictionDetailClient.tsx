@@ -12,6 +12,8 @@ import {
   decodeAnswerLabel,
   encodeAnswerBytes32,
   formatUsdcUnits,
+  formatUtcDeadline,
+  getRealityMarketLifecycle,
   minBondRequired,
   parseUsdcInput,
   REALITY_ERC20_ABI,
@@ -123,6 +125,23 @@ export default function PredictionDetailClient({
       return;
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
+    const liveLifecycle = getRealityMarketLifecycle({
+      openingTs: market.openingTs,
+      finalizeTs: market.finalizeTs,
+      isPendingArbitration: market.isPendingArbitration,
+      isFinalized: market.isFinalized,
+      nowSec,
+    });
+    if (liveLifecycle.isScheduled) {
+      setErrorMessage(`Answers open on ${formatUtcDeadline(market.openingTs)}.`);
+      return;
+    }
+    if (!liveLifecycle.canSubmitAnswer) {
+      setErrorMessage("This market is no longer accepting answers.");
+      return;
+    }
+
     try {
       const bond = parseUsdcInput(bondUsdc);
       if (bond < requiredMin) {
@@ -205,6 +224,24 @@ export default function PredictionDetailClient({
     }
   }
 
+  const lifecycle = getRealityMarketLifecycle({
+    openingTs: market.openingTs,
+    finalizeTs: market.finalizeTs,
+    isPendingArbitration: market.isPendingArbitration,
+    isFinalized: market.isFinalized,
+  });
+
+  const statusBadgeLabel =
+    lifecycle.phase === "arbitration"
+      ? "In Kleros Arbitration"
+      : lifecycle.phase === "finalized"
+        ? "Finalized"
+        : lifecycle.phase === "scheduled"
+          ? "Awaiting Outcome"
+          : lifecycle.phase === "finalizing"
+            ? "Active Challenge"
+            : "Open for Answers";
+
   return (
     <main id="mixtape-ui" className="mixtape-ui">
       <div className="mt-page mt-predict-page">
@@ -228,22 +265,14 @@ export default function PredictionDetailClient({
             <span className="mt-predict-pill">{market.category}</span>
             <span
               className={`mt-predict-status${
-                market.isFinalized
+                lifecycle.isFinalized
                   ? " is-finalized"
-                  : market.isPendingArbitration
+                  : lifecycle.isPendingArbitration
                     ? " is-disputed"
                     : ""
               }`}
             >
-              {market.isPendingArbitration
-                ? "In Kleros Arbitration"
-                : market.isFinalized
-                  ? "Finalized"
-                  : market.openingTs > Math.floor(Date.now() / 1000)
-                    ? "Awaiting Outcome"
-                    : market.leadingLabel
-                      ? "Active Challenge"
-                      : "Open for Answers"}
+              {statusBadgeLabel}
             </span>
           </div>
 
@@ -269,17 +298,15 @@ export default function PredictionDetailClient({
             {market.openingTs > 0 ? (
               <div>
                 <dt>
-                  {market.openingTs > Math.floor(Date.now() / 1000)
-                    ? "Opens for answers"
-                    : "Opened for answers"}
+                  {lifecycle.isScheduled ? "Opens for answers" : "Opened for answers"}
                 </dt>
-                <dd>{new Date(market.openingTs * 1000).toUTCString().replace("GMT", "UTC")}</dd>
+                <dd>{formatUtcDeadline(market.openingTs)}</dd>
               </div>
             ) : null}
             {market.finalizeTs > 0 ? (
               <div>
-                <dt>{market.isFinalized ? "Finalized at" : "Finalizes at"}</dt>
-                <dd>{new Date(market.finalizeTs * 1000).toLocaleString()}</dd>
+                <dt>{lifecycle.isFinalized ? "Finalized at" : "Finalizes at"}</dt>
+                <dd>{formatUtcDeadline(market.finalizeTs)}</dd>
               </div>
             ) : null}
           </dl>
@@ -304,7 +331,15 @@ export default function PredictionDetailClient({
           </div>
         </article>
 
-        {!market.isFinalized && !market.isPendingArbitration ? (
+        {lifecycle.isScheduled ? (
+          <section className="mt-predict-card" aria-label="Answers not open yet">
+            <h2>Answers Not Open Yet</h2>
+            <p className="mt-predict-note">
+              Answers open once the market deadline passes on{" "}
+              <strong>{formatUtcDeadline(market.openingTs)}</strong>.
+            </p>
+          </section>
+        ) : lifecycle.canSubmitAnswer ? (
           <section className="mt-predict-card" aria-label="Submit USDC prediction">
             <h2>{market.leadingLabel ? "Challenge Current Answer" : "Submit First Answer"}</h2>
             <form className="mt-predict-form" onSubmit={(e) => void handleSubmitAnswer(e)}>
@@ -375,7 +410,11 @@ export default function PredictionDetailClient({
                 </p>
               ) : null}
 
-              <button type="submit" className="mt-primary" disabled={busy}>
+              <button
+                type="submit"
+                className="mt-primary"
+                disabled={busy || !lifecycle.canSubmitAnswer}
+              >
                 {busy
                   ? "Submitting on Base…"
                   : authenticated

@@ -42,6 +42,84 @@ export const NO_ANSWER_HEX = zeroHash;
 
 export type PredictionQuestionType = "bool" | "single-select";
 export type UsdcBondTierId = "casual" | "creator" | "brand";
+export type RealityMarketPhase =
+  | "scheduled"
+  | "open"
+  | "finalizing"
+  | "arbitration"
+  | "finalized";
+
+export type RealityMarketLifecycle = {
+  phase: RealityMarketPhase;
+  canSubmitAnswer: boolean;
+  isScheduled: boolean;
+  isFinalizing: boolean;
+  isPendingArbitration: boolean;
+  isFinalized: boolean;
+};
+
+/**
+ * Computes Reality.eth market lifecycle strictly from `opening_ts`, `finalize_ts`,
+ * and `is_pending_arbitration` — NEVER from `opening_ts + timeout`, because
+ * unanswered questions stay open indefinitely and every new answer resets `finalize_ts`.
+ */
+export function getRealityMarketLifecycle(params: {
+  openingTs: number;
+  finalizeTs: number;
+  isPendingArbitration: boolean;
+  isFinalized?: boolean;
+  nowSec?: number;
+}): RealityMarketLifecycle {
+  const now = params.nowSec ?? Math.floor(Date.now() / 1000);
+  if (params.isPendingArbitration) {
+    return {
+      phase: "arbitration",
+      canSubmitAnswer: false,
+      isScheduled: false,
+      isFinalizing: false,
+      isPendingArbitration: true,
+      isFinalized: false,
+    };
+  }
+  if (Boolean(params.isFinalized) || (params.finalizeTs > 0 && params.finalizeTs <= now)) {
+    return {
+      phase: "finalized",
+      canSubmitAnswer: false,
+      isScheduled: false,
+      isFinalizing: false,
+      isPendingArbitration: false,
+      isFinalized: true,
+    };
+  }
+  if (params.openingTs > now) {
+    return {
+      phase: "scheduled",
+      canSubmitAnswer: false,
+      isScheduled: true,
+      isFinalizing: false,
+      isPendingArbitration: false,
+      isFinalized: false,
+    };
+  }
+  if (params.finalizeTs > now) {
+    return {
+      phase: "finalizing",
+      canSubmitAnswer: true,
+      isScheduled: false,
+      isFinalizing: true,
+      isPendingArbitration: false,
+      isFinalized: false,
+    };
+  }
+  return {
+    phase: "open",
+    canSubmitAnswer: true,
+    isScheduled: false,
+    isFinalizing: false,
+    isPendingArbitration: false,
+    isFinalized: false,
+  };
+}
 
 export const USDC_BOND_TIERS: ReadonlyArray<{
   id: UsdcBondTierId;

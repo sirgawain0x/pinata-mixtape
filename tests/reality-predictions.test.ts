@@ -13,6 +13,7 @@ import {
   formatSelfContainedQuestionText,
   formatUsdcUnits,
   formatUtcDeadline,
+  getRealityMarketLifecycle,
   getRealityUsdcArbitrator,
   minBondRequired,
   NO_ANSWER_HEX,
@@ -213,6 +214,95 @@ test("formatSelfContainedQuestionText embeds reference URL and exact UTC deadlin
       deadlineUnixSeconds: jan1_2027_utc,
     }),
     "Will this video trend before Sunday UTC (https://tv.creativeplatform.xyz/discover/test-video) before January 1, 2027, 00:00 UTC?",
+  );
+});
+
+test("getRealityMarketLifecycle uses finalize_ts and arbitration instead of opening_ts + timeout", () => {
+  // Scheduled (before opening_ts): cannot answer yet.
+  assert.deepEqual(
+    getRealityMarketLifecycle({
+      openingTs: 200_000,
+      finalizeTs: 0,
+      isPendingArbitration: false,
+      nowSec: 100_000,
+    }),
+    {
+      phase: "scheduled",
+      canSubmitAnswer: false,
+      isScheduled: true,
+      isFinalizing: false,
+      isPendingArbitration: false,
+      isFinalized: false,
+    },
+  );
+
+  // Unanswered >24h after opening_ts stays OPEN indefinitely.
+  assert.equal(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 0,
+      isPendingArbitration: false,
+      nowSec: 500_000,
+    }).phase,
+    "open",
+  );
+  assert.equal(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 0,
+      isPendingArbitration: false,
+      nowSec: 500_000,
+    }).canSubmitAnswer,
+    true,
+  );
+
+  // Newer answer reset finalize_ts into the future (past opening_ts + timeout): still finalizing & challengeable.
+  assert.equal(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 600_000,
+      isPendingArbitration: false,
+      nowSec: 500_000,
+    }).phase,
+    "finalizing",
+  );
+  assert.equal(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 600_000,
+      isPendingArbitration: false,
+      nowSec: 500_000,
+    }).canSubmitAnswer,
+    true,
+  );
+
+  // Pending arbitration overrides even an elapsed finalize_ts.
+  assert.deepEqual(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 2_000,
+      isPendingArbitration: true,
+      nowSec: 500_000,
+    }),
+    {
+      phase: "arbitration",
+      canSubmitAnswer: false,
+      isScheduled: false,
+      isFinalizing: false,
+      isPendingArbitration: true,
+      isFinalized: false,
+    },
+  );
+
+  // Elapsed finalize_ts without arbitration is finalized.
+  assert.equal(
+    getRealityMarketLifecycle({
+      openingTs: 1_000,
+      finalizeTs: 400_000,
+      isPendingArbitration: false,
+      nowSec: 500_000,
+    }).phase,
+    "finalized",
   );
 });
 

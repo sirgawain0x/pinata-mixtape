@@ -22,6 +22,7 @@ import {
   formatSelfContainedQuestionText,
   formatUsdcUnits,
   formatUtcDeadline,
+  getRealityMarketLifecycle,
   getRealityUsdcArbitrator,
   normalizeReferenceUrl,
   parseUsdcInput,
@@ -52,14 +53,14 @@ const QUICK_PRESETS = [
   },
   {
     label: "Mixtape Discovery",
-    title: "Will this week's featured Mixtape reach 10+ community tracks before Sunday UTC?",
+    title: "Will this week's featured Mixtape reach 10+ community tracks?",
     category: "mixtape",
     tier: "casual" as UsdcBondTierId,
     timeout: 86_400,
   },
   {
     label: "Creator Challenge",
-    title: "Will the winning Songchain track earn at least 100 USDC in community tips this month?",
+    title: "Will the winning Songchain track earn at least 100 USDC in community tips?",
     category: "songchain",
     tier: "creator" as UsdcBondTierId,
     timeout: 259_200,
@@ -652,26 +653,37 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
           </div>
         ) : (
           <div className="mt-predict-grid">
-            {filteredMarkets.map((market) => (
+            {filteredMarkets.map((market) => {
+              const lifecycle = getRealityMarketLifecycle({
+                openingTs: market.openingTs,
+                finalizeTs: market.finalizeTs,
+                isPendingArbitration: market.isPendingArbitration,
+                isFinalized: market.isFinalized,
+              });
+              const statusLabel =
+                lifecycle.phase === "arbitration"
+                  ? "In Kleros Arbitration"
+                  : lifecycle.phase === "finalized"
+                    ? "Finalized"
+                    : lifecycle.phase === "scheduled"
+                      ? "Awaiting Outcome"
+                      : lifecycle.phase === "finalizing"
+                        ? "Active Challenge"
+                        : "Open for Answers";
+              return (
               <article key={market.id} className="mt-predict-card">
                 <div className="mt-predict-card-top">
                   <span className="mt-predict-pill">{market.category}</span>
                   <span
                     className={`mt-predict-status${
-                      market.isFinalized
+                      lifecycle.isFinalized
                         ? " is-finalized"
-                        : market.isPendingArbitration
+                        : lifecycle.isPendingArbitration
                           ? " is-disputed"
                           : ""
                     }`}
                   >
-                    {market.isPendingArbitration
-                      ? "In Kleros Arbitration"
-                      : market.isFinalized
-                        ? "Finalized"
-                        : market.leadingLabel
-                          ? "Active Challenge"
-                          : "Open"}
+                    {statusLabel}
                   </span>
                 </div>
                 <h3>
@@ -699,7 +711,11 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
                 </dl>
                 <div className="mt-predict-card-actions">
                   <Link href={`/predict/${market.id}`} className="mt-primary">
-                    {market.isFinalized ? "View / Claim" : "Predict (USDC)"}
+                    {lifecycle.isFinalized
+                      ? "View / Claim"
+                      : lifecycle.isScheduled || lifecycle.isPendingArbitration
+                        ? "View market"
+                        : "Predict (USDC)"}
                   </Link>
                   <a
                     href={market.realityUrl}
@@ -711,7 +727,8 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
                   </a>
                 </div>
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
