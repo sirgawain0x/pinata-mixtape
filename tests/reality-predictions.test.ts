@@ -184,6 +184,36 @@ test("formatSelfContainedQuestionText embeds reference URL and exact UTC deadlin
     }),
     formatted,
   );
+
+  // URL containing /utc/ must not suppress the deadline, and changing deadline replaces the old suffix.
+  const withUtcUrl = formatSelfContainedQuestionText({
+    title: "Will this video reach 10 comments?",
+    sourceUrl: "https://example.com/utc/video",
+    deadlineUnixSeconds: jan1_2027_utc,
+  });
+  assert.equal(
+    withUtcUrl,
+    "Will this video reach 10 comments (https://example.com/utc/video) before January 1, 2027, 00:00 UTC?",
+  );
+
+  const feb2_2027_utc = Date.UTC(2027, 1, 2, 12, 30, 0) / 1000;
+  assert.equal(
+    formatSelfContainedQuestionText({
+      title: withUtcUrl,
+      sourceUrl: "https://example.com/utc/video",
+      deadlineUnixSeconds: feb2_2027_utc,
+    }),
+    "Will this video reach 10 comments (https://example.com/utc/video) before February 2, 2027, 12:30 UTC?",
+  );
+
+  assert.equal(
+    formatSelfContainedQuestionText({
+      title: "Will this video trend before Sunday UTC?",
+      sourceUrl: "https://tv.creativeplatform.xyz/discover/test-video",
+      deadlineUnixSeconds: jan1_2027_utc,
+    }),
+    "Will this video trend before Sunday UTC (https://tv.creativeplatform.xyz/discover/test-video) before January 1, 2027, 00:00 UTC?",
+  );
 });
 
 test("formats Reality.eth Base USDC question URL and claimWinnings params in reverse order", () => {
