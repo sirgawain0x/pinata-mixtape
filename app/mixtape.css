@@ -1548,3 +1548,287 @@
   }
 }
 
+/* --- Prediction Markets (Base USDC Reality.eth + Kleros) --- */
+#mixtape-ui .mt-predict-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  padding-bottom: 48px;
+}
+#mixtape-ui .mt-predict-nav-link {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mint);
+  padding: 8px 10px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+#mixtape-ui .mt-predict-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 24px;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+#mixtape-ui .mt-predict-hero h1 {
+  margin: 6px 0 8px;
+  font-size: clamp(26px, 4vw, 36px);
+  line-height: 1.1;
+  color: var(--text);
+}
+#mixtape-ui .mt-predict-lede {
+  margin: 0;
+  max-width: 62ch;
+  font-size: 14px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.78);
+}
+#mixtape-ui .mt-predict-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#mixtape-ui .mt-predict-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+#mixtape-ui .mt-predict-meta-strip a {
+  color: var(--mint);
+  text-decoration: underline;
+}
+#mixtape-ui .mt-predict-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: 10px;
+  min-width: 0;
+}
+#mixtape-ui .mt-predict-jump {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+#mixtape-ui .mt-predict-jump input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+#mixtape-ui .mt-predict-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+  gap: 16px;
+  min-width: 0;
+}
+#mixtape-ui .mt-predict-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 18px;
+  border-radius: 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  min-width: 0;
+  box-sizing: border-box;
+}
+#mixtape-ui .mt-predict-card h2,
+#mixtape-ui .mt-predict-card h3 {
+  margin: 0;
+  line-height: 1.3;
+  overflow-wrap: break-word;
+}
+#mixtape-ui .mt-predict-card h3 a {
+  color: var(--text);
+  text-decoration: none;
+}
+#mixtape-ui .mt-predict-card h3 a:hover {
+  color: var(--mint);
+}
+#mixtape-ui .mt-predict-card-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#mixtape-ui .mt-predict-pill {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--mint);
+  background: rgba(0, 245, 160, 0.1);
+  border: 1px solid rgba(0, 245, 160, 0.35);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+#mixtape-ui .mt-predict-status {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+#mixtape-ui .mt-predict-status.is-finalized {
+  color: var(--bg);
+  background: var(--mint);
+}
+#mixtape-ui .mt-predict-status.is-disputed {
+  color: #ffd5c2;
+  background: rgba(255, 107, 53, 0.25);
+}
+#mixtape-ui .mt-predict-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+}
+#mixtape-ui .mt-predict-stats dt {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.62);
+}
+#mixtape-ui .mt-predict-stats dd {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+#mixtape-ui .mt-predict-card-actions,
+#mixtape-ui .mt-predict-success-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+#mixtape-ui .mt-predict-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#mixtape-ui .mt-predict-chip {
+  font-size: 12px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 245, 160, 0.35);
+  background: rgba(0, 245, 160, 0.08);
+  color: var(--mint);
+  cursor: pointer;
+}
+#mixtape-ui .mt-predict-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+#mixtape-ui .mt-predict-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 12px;
+}
+#mixtape-ui .mt-predict-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+#mixtape-ui .mt-predict-tier-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  gap: 8px;
+}
+#mixtape-ui .mt-predict-tier-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  min-block-size: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+#mixtape-ui .mt-predict-tier-btn strong {
+  font-size: 13px;
+}
+#mixtape-ui .mt-predict-tier-btn small {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.68);
+}
+#mixtape-ui .mt-predict-tier-btn.is-active {
+  border-color: var(--mint);
+  background: rgba(0, 245, 160, 0.14);
+  color: var(--mint);
+}
+#mixtape-ui .mt-predict-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.7);
+}
+#mixtape-ui .mt-predict-success {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+  background: rgba(0, 245, 160, 0.08);
+}
+#mixtape-ui .mt-predict-outcomes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#mixtape-ui .mt-predict-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 44px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+}
+#mixtape-ui .mt-predict-radio input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--mint);
+}
+#mixtape-ui .mt-predict-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+#mixtape-ui .mt-predict-history li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+}
+@media (max-width: 760px) {
+  #mixtape-ui .mt-predict-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

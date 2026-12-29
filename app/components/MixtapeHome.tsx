@@ -151,6 +151,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
         <button type="button" onClick={() => startPlaylist()}><MixtapeIcon name="playlist"/><span>PLAYLIST</span></button>
         <button type="button" aria-haspopup="dialog" aria-expanded={postOpen} onClick={() => setPostOpen(true)}><MixtapeIcon name="post"/><span>POST</span></button>
         <Link href="/?page=tracks" aria-current={page === "tracks" ? "page" : undefined}><MixtapeIcon name="track"/><span>TRACK</span></Link>
+        <Link href="/predict"><MixtapeIcon name="live"/><span>PREDICT</span></Link>
       </nav>
       {notice ? <div className="mt-notice" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="Dismiss notification">×</button></div> : null}
       {selectedMix ? <PlaylistDetail key={selectedMix.id} mix={selectedMix} trackIndex={Math.max(0, Number(params.get("track")) || 0)}
@@ -198,7 +199,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
         </> : null}
       </>}
       {isHome ? null : feed}
-      <footer className="mt-footer"><MixtapeMark small/><span>Made for the love of the mix.</span>{creator ? <Link href="/dashboard">Creator studio ↗</Link> : null}</footer>
+      <footer className="mt-footer"><MixtapeMark small/><span>Made for the love of the mix.</span><Link href="/predict">Predictions ↗</Link>{creator ? <Link href="/dashboard">Creator studio ↗</Link> : null}</footer>
     </div>
     {isHome ? <div className="mt-home-dock">
       {featuredTrack ? <Link className="mt-featured-track" href={`/?mix=${featuredTrack.mix.id}&track=${featuredTrack.index}`}

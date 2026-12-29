@@ -51,7 +51,7 @@ export async function sendSmartWalletCalls(
   signerWallet: ConnectedWallet,
   calls: CallRequest[],
   options?: SmartWalletAuthOptions
-): Promise<{ id: string }> {
+): Promise<{ id: string; transactionHash?: `0x${string}` }> {
   const client = await createAlchemySmartWalletClient(signerWallet, options);
   const account = await client.requestAccount({
     creationHint: { accountType: "sma-b" }
@@ -81,5 +81,15 @@ export async function sendSmartWalletCalls(
     throw new Error("Smart wallet transaction failed.");
   }
 
-  return { id: result.id };
+  const receipts =
+    typeof status === "object" && status && "receipts" in status
+      ? (status as { receipts?: Array<{ transactionHash?: string }> }).receipts
+      : undefined;
+  const rawHash = receipts?.[0]?.transactionHash;
+  const transactionHash =
+    typeof rawHash === "string" && /^0x[a-fA-F0-9]{64}$/.test(rawHash)
+      ? (rawHash as `0x${string}`)
+      : undefined;
+
+  return { id: result.id, transactionHash };
 }
