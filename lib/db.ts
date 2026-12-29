@@ -18,6 +18,61 @@ let sqliteDb: SqliteDb | null = null;
 let tursoClient: Client | null = null;
 let initPromise: Promise<void> | null = null;
 
+const TRANSIENT_LIBSQL_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT"
+]);
+
+const TRANSIENT_LIBSQL_MESSAGE_RE =
+  /fetch failed|etimedout|econnreset|socket hang up|other side closed|network error|tls/i;
+
+/** Detects transient network/transport failures (never SQL constraint or logic errors). */
+export function isTransientLibsqlError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
+    if (typeof current === "object") {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string" && TRANSIENT_LIBSQL_CODES.has(code.toUpperCase())) {
+        return true;
+      }
+      const message = (current as { message?: unknown }).message;
+      if (typeof message === "string" && TRANSIENT_LIBSQL_MESSAGE_RE.test(message)) {
+        return true;
+      }
+      current = (current as { cause?: unknown }).cause;
+    } else if (typeof current === "string" && TRANSIENT_LIBSQL_MESSAGE_RE.test(current)) {
+      return true;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export function resetLibsqlClient(): void {
+  if (tursoClient) {
+    try {
+      tursoClient.close();
+    } catch {
+      // Ignore close errors while evicting a broken socket.
+    }
+    tursoClient = null;
+  }
+}
+
+export function resetDbInitForTests(): void {
+  initPromise = null;
+  resetLibsqlClient();
+}
+
 export function getLibsqlClient(): Client {
   if (!useLibsql()) {
     throw new Error("Turso is not configured (set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN).");
@@ -60,14 +115,26 @@ export function getSqliteDatabase(): SqliteDb {
 
 async function initialize(): Promise<void> {
   if (useLibsql()) {
-    await bootstrapLibsql(getLibsqlClient());
+    try {
+      await bootstrapLibsql(getLibsqlClient());
+    } catch (error) {
+      if (!isTransientLibsqlError(error)) throw error;
+      resetLibsqlClient();
+      await bootstrapLibsql(getLibsqlClient());
+    }
   } else {
     getSqliteDatabase();
   }
 }
 
-/** Ensures schema exists before any query. */
+/** Ensures schema exists before any query. Never caches a rejected promise. */
 export function dbReady(): Promise<void> {
-  if (!initPromise) initPromise = initialize();
+  if (!initPromise) {
+    initPromise = initialize().catch((error) => {
+      initPromise = null;
+      resetLibsqlClient();
+      throw error;
+    });
+  }
   return initPromise;
 }

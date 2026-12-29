@@ -1,5 +1,12 @@
 import type { InArgs, InStatement, InValue, ResultSet, Row, Transaction } from "@libsql/client";
-import { dbReady, getLibsqlClient, getSqliteDatabase, useLibsql } from "./db";
+import {
+  dbReady,
+  getLibsqlClient,
+  getSqliteDatabase,
+  isTransientLibsqlError,
+  resetLibsqlClient,
+  useLibsql
+} from "./db";
 
 export type ExecResult = { changes: number; lastInsertRowid: number };
 
@@ -28,6 +35,16 @@ function libsqlStmt(sql: string, params?: Record<string, unknown> | unknown[]): 
   if (params === undefined) return sql;
   if (Array.isArray(params)) return { sql, args: params as InValue[] };
   return { sql, args: params as InArgs };
+}
+
+async function executeLibsqlRead(stmt: InStatement): Promise<ResultSet> {
+  try {
+    return await getLibsqlClient().execute(stmt);
+  } catch (error) {
+    if (!isTransientLibsqlError(error)) throw error;
+    resetLibsqlClient();
+    return await getLibsqlClient().execute(stmt);
+  }
 }
 
 export async function txGet<T extends Record<string, unknown>>(
@@ -59,14 +76,21 @@ export async function sqlRun(
 ): Promise<ExecResult> {
   await dbReady();
   if (useLibsql()) {
-    const client = getLibsqlClient();
-    const rs = await client.execute(libsqlStmt(sql, params));
-    const rid = rs.lastInsertRowid;
-    return {
-      changes: rs.rowsAffected,
-      lastInsertRowid:
-        rid === undefined ? 0 : typeof rid === "bigint" ? (rid <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rid) : 0) : Number(rid)
-    };
+    try {
+      const client = getLibsqlClient();
+      const rs = await client.execute(libsqlStmt(sql, params));
+      const rid = rs.lastInsertRowid;
+      return {
+        changes: rs.rowsAffected,
+        lastInsertRowid:
+          rid === undefined ? 0 : typeof rid === "bigint" ? (rid <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rid) : 0) : Number(rid)
+      };
+    } catch (error) {
+      if (isTransientLibsqlError(error)) {
+        resetLibsqlClient();
+      }
+      throw error;
+    }
   }
   const db = getSqliteDatabase();
   const stmt = db.prepare(sql);
@@ -80,7 +104,7 @@ export async function sqlGet<T extends Record<string, unknown>>(
 ): Promise<T | undefined> {
   await dbReady();
   if (useLibsql()) {
-    const rs = await getLibsqlClient().execute(libsqlStmt(sql, params));
+    const rs = await executeLibsqlRead(libsqlStmt(sql, params));
     return firstRow<T>(rs);
   }
   const db = getSqliteDatabase();
@@ -95,7 +119,7 @@ export async function sqlAll<T extends Record<string, unknown>>(
 ): Promise<T[]> {
   await dbReady();
   if (useLibsql()) {
-    const rs = await getLibsqlClient().execute(libsqlStmt(sql, params));
+    const rs = await executeLibsqlRead(libsqlStmt(sql, params));
     return allRows<T>(rs);
   }
   const db = getSqliteDatabase();
@@ -111,15 +135,22 @@ export async function withWriteTransaction(work: {
 }): Promise<void> {
   await dbReady();
   if (useLibsql()) {
-    const client = getLibsqlClient();
-    const tx = await client.transaction("write");
     try {
-      await work.libsql(tx);
-      await tx.commit();
-    } finally {
-      tx.close();
+      const client = getLibsqlClient();
+      const tx = await client.transaction("write");
+      try {
+        await work.libsql(tx);
+        await tx.commit();
+      } finally {
+        tx.close();
+      }
+      return;
+    } catch (error) {
+      if (isTransientLibsqlError(error)) {
+        resetLibsqlClient();
+      }
+      throw error;
     }
-    return;
   }
   getSqliteDatabase().transaction(work.sqlite)();
 }

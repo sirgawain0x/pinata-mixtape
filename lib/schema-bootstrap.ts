@@ -1,8 +1,17 @@
 /**
  * One-time schema + migrations shared by local better-sqlite3 and remote Turso/libSQL.
  */
-import type { Client } from "@libsql/client";
-import type { SqliteDb } from "./db";
+import type { Client, ResultSet } from "@libsql/client";
+import { isTransientLibsqlError, type SqliteDb } from "./db";
+
+export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-29-v1";
+
+const SCHEMA_META_DDL = `
+  CREATE TABLE IF NOT EXISTS _schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`;
 
 // Replace known search placeholders with verified recording links.
 const RECORDING_LINK_BACKFILL = `
@@ -455,60 +464,124 @@ export function bootstrapSqlite(database: SqliteDb): void {
   }
 }
 
-export async function bootstrapLibsql(client: Client): Promise<void> {
-  await client.executeMultiple(
-    MIX_SCHEMA_DDL + STATION_SCHEMA_DDL + PLAYLIST_DRAFT_PAYMENTS_DDL + PARTY_SESSIONS_DDL
-  );
-
-  const tryAlter = async (sql: string) => {
-    try {
-      await client.execute(sql);
-    } catch {
-      /* column exists */
+function columnNamesFromPragma(rs: ResultSet): Set<string> {
+  const nameIdx = rs.columns.indexOf("name");
+  const names = new Set<string>();
+  for (const row of rs.rows) {
+    const raw =
+      (row as { name?: unknown }).name ??
+      (nameIdx >= 0 ? (row as Record<number, unknown>)[nameIdx] : (row as Record<number, unknown>)[1]);
+    if (typeof raw === "string" && raw.length > 0) {
+      names.add(raw);
     }
-  };
-  const mixColumns = await client.execute("PRAGMA table_info(mixes)");
-  for (const [name, definition] of [
-    ["creators", "TEXT NOT NULL DEFAULT '[]'"],
-    ["genre", "TEXT NOT NULL DEFAULT ''"],
-    ["source_url", "TEXT NOT NULL DEFAULT ''"]
-  ]) {
-    if (!mixColumns.rows.some((column) => column.name === name)) {
-      try {
-        await client.execute(`ALTER TABLE mixes ADD COLUMN ${name} ${definition}`);
-      } catch (error) {
-        const columns = await client.execute("PRAGMA table_info(mixes)");
-        if (!columns.rows.some((column) => column.name === name)) throw error;
+  }
+  return names;
+}
+
+function isExpectedSchemaError(error: unknown): boolean {
+  if (isTransientLibsqlError(error)) return false;
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /no such table|duplicate column|already exists/i.test(msg);
+}
+
+export async function bootstrapLibsql(client: Client): Promise<void> {
+  // Fast path: 1 lightweight read instead of 22+ sequential DDL/PRAGMA round-trips on every cold start.
+  try {
+    const meta = await client.execute({
+      sql: "SELECT value FROM _schema_meta WHERE key = ?",
+      args: ["bootstrap_version"]
+    });
+    if (meta.rows.length > 0) {
+      const valueIdx = meta.columns.indexOf("value");
+      const row0 = meta.rows[0];
+      const currentVersion =
+        (row0 as { value?: unknown } | undefined)?.value ??
+        (valueIdx >= 0 ? (row0 as Record<number, unknown> | undefined)?.[valueIdx] : undefined) ??
+        (row0 as Record<number, unknown> | undefined)?.[0];
+      if (String(currentVersion ?? "") === SCHEMA_BOOTSTRAP_VERSION) {
+        return;
       }
+    }
+  } catch (error) {
+    if (!isExpectedSchemaError(error)) {
+      throw error;
     }
   }
 
-  await tryAlter(`ALTER TABLE songs ADD COLUMN musicbrainz_id TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN youtube_url TEXT`);
-  await tryAlter(`ALTER TABLE mix_moments ADD COLUMN segment_id INTEGER`);
+  await client.executeMultiple(
+    MIX_SCHEMA_DDL +
+      STATION_SCHEMA_DDL +
+      PLAYLIST_DRAFT_PAYMENTS_DDL +
+      PARTY_SESSIONS_DDL +
+      SCHEMA_META_DDL
+  );
 
-  await tryAlter(`ALTER TABLE mixes ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1`);
-  await tryAlter(`ALTER TABLE mixes ADD COLUMN slug TEXT`);
-  await tryAlter(`ALTER TABLE mixes ADD COLUMN published_at TEXT`);
-  await tryAlter(`ALTER TABLE mixes ADD COLUMN creator_id INTEGER`);
-  await tryAlter(`ALTER TABLE creators ADD COLUMN metoken_address TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN embed_source_kind TEXT NOT NULL DEFAULT 'youtube'`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN embed_iframe_url TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN release_date TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN album_title TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN audio_cid TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN audio_url TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN duration_seconds INTEGER`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN is_curated INTEGER NOT NULL DEFAULT 0`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN creative_tv_url TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN creative_tv_post_id TEXT`);
-  await tryAlter(`ALTER TABLE songs ADD COLUMN livepeer_playback_id TEXT`);
+  const [mixInfo, songInfo, momentInfo, creatorInfo] = await Promise.all([
+    client.execute("PRAGMA table_info(mixes)"),
+    client.execute("PRAGMA table_info(songs)"),
+    client.execute("PRAGMA table_info(mix_moments)"),
+    client.execute("PRAGMA table_info(creators)")
+  ]);
+
+  const existingColumns: Record<string, Set<string>> = {
+    mixes: columnNamesFromPragma(mixInfo),
+    songs: columnNamesFromPragma(songInfo),
+    mix_moments: columnNamesFromPragma(momentInfo),
+    creators: columnNamesFromPragma(creatorInfo)
+  };
+
+  const ensureColumn = async (table: keyof typeof existingColumns, column: string, definition: string) => {
+    if (existingColumns[table].has(column)) return;
+    try {
+      await client.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      existingColumns[table].add(column);
+    } catch (error) {
+      if (!isExpectedSchemaError(error)) throw error;
+      const refreshed = await client.execute(`PRAGMA table_info(${table})`);
+      if (!columnNamesFromPragma(refreshed).has(column)) throw error;
+      existingColumns[table].add(column);
+    }
+  };
+
+  for (const [name, definition] of [
+    ["creators", "TEXT NOT NULL DEFAULT '[]'"],
+    ["genre", "TEXT NOT NULL DEFAULT ''"],
+    ["source_url", "TEXT NOT NULL DEFAULT ''"],
+    ["is_public", "INTEGER NOT NULL DEFAULT 1"],
+    ["slug", "TEXT"],
+    ["published_at", "TEXT"],
+    ["creator_id", "INTEGER"]
+  ] as const) {
+    await ensureColumn("mixes", name, definition);
+  }
+
+  await ensureColumn("mix_moments", "segment_id", "INTEGER");
+  await ensureColumn("creators", "metoken_address", "TEXT");
+
+  for (const [name, definition] of [
+    ["musicbrainz_id", "TEXT"],
+    ["youtube_url", "TEXT"],
+    ["embed_source_kind", "TEXT NOT NULL DEFAULT 'youtube'"],
+    ["embed_iframe_url", "TEXT"],
+    ["release_date", "TEXT"],
+    ["album_title", "TEXT"],
+    ["audio_cid", "TEXT"],
+    ["audio_url", "TEXT"],
+    ["duration_seconds", "INTEGER"],
+    ["is_curated", "INTEGER NOT NULL DEFAULT 0"],
+    ["creative_tv_url", "TEXT"],
+    ["creative_tv_post_id", "TEXT"],
+    ["livepeer_playback_id", "TEXT"]
+  ] as const) {
+    await ensureColumn("songs", name, definition);
+  }
+
   await client.executeMultiple(RECORDING_LINK_BACKFILL);
 
   try {
     await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mixes_slug_unique ON mixes(slug COLLATE NOCASE) WHERE slug IS NOT NULL AND TRIM(slug) <> ''`);
-  } catch {
-    /* exists */
+  } catch (error) {
+    if (!isExpectedSchemaError(error)) throw error;
   }
 
   async function voiceClonesNeedsProviderUniqueMigrationRemote(): Promise<boolean> {
@@ -526,4 +599,9 @@ export async function bootstrapLibsql(client: Client): Promise<void> {
   if (await voiceClonesNeedsProviderUniqueMigrationRemote()) {
     await client.executeMultiple(VOICE_CLONE_MIGRATION_DDL);
   }
+
+  await client.execute({
+    sql: "INSERT OR REPLACE INTO _schema_meta (key, value) VALUES (?, ?)",
+    args: ["bootstrap_version", SCHEMA_BOOTSTRAP_VERSION]
+  });
 }
