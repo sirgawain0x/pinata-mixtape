@@ -239,9 +239,11 @@ export default function PredictionDetailClient({
                 ? "In Kleros Arbitration"
                 : market.isFinalized
                   ? "Finalized"
-                  : market.leadingLabel
-                    ? "Active Challenge"
-                    : "Open"}
+                  : market.openingTs > Math.floor(Date.now() / 1000)
+                    ? "Awaiting Outcome"
+                    : market.leadingLabel
+                      ? "Active Challenge"
+                      : "Open for Answers"}
             </span>
           </div>
 
@@ -261,9 +263,19 @@ export default function PredictionDetailClient({
               <dd>{formatUsdcUnits(market.leadingBond || "0")} USDC</dd>
             </div>
             <div>
-              <dt>Challenge timeout</dt>
-              <dd>{Math.round(market.timeout / 3600)} hours</dd>
+              <dt>Challenge period</dt>
+              <dd>{Math.round(market.timeout / 3600)} hours (resets per answer)</dd>
             </div>
+            {market.openingTs > 0 ? (
+              <div>
+                <dt>
+                  {market.openingTs > Math.floor(Date.now() / 1000)
+                    ? "Opens for answers"
+                    : "Opened for answers"}
+                </dt>
+                <dd>{new Date(market.openingTs * 1000).toUTCString().replace("GMT", "UTC")}</dd>
+              </div>
+            ) : null}
             {market.finalizeTs > 0 ? (
               <div>
                 <dt>{market.isFinalized ? "Finalized at" : "Finalizes at"}</dt>

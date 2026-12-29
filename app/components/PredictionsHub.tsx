@@ -17,9 +17,13 @@ import {
   buildCreativeTvQuestionUrl,
   buildRealityDappQuestionUrl,
   CHALLENGE_TIMEOUT_OPTIONS,
+  DEFAULT_CHALLENGE_TIMEOUT_SECONDS,
   encodeRealityQuestionText,
+  formatSelfContainedQuestionText,
   formatUsdcUnits,
+  formatUtcDeadline,
   getRealityUsdcArbitrator,
+  normalizeReferenceUrl,
   parseUsdcInput,
   PREDICTION_CATEGORIES,
   REALITY_ERC20_ABI,
@@ -62,6 +66,13 @@ const QUICK_PRESETS = [
   },
 ];
 
+function defaultDeadlineLocalInput(hoursAhead = 4): string {
+  const target = new Date(Date.now() + hoursAhead * 3_600 * 1000);
+  target.setSeconds(0, 0);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`;
+}
+
 export default function PredictionsHub({ initialMarkets, initialCreator }: Props) {
   const router = useRouter();
   const { authenticated, login, getAccessToken } = usePrivy();
@@ -76,10 +87,12 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
 
   // Create form state
   const [title, setTitle] = useState("");
+  const [referenceUrl, setReferenceUrl] = useState("");
+  const [deadlineLocal, setDeadlineLocal] = useState<string>(() => defaultDeadlineLocalInput(4));
   const [questionType, setQuestionType] = useState<PredictionQuestionType>("bool");
   const [outcomesText, setOutcomesText] = useState("Option A\nOption B");
   const [category, setCategory] = useState<string>("mixtape");
-  const [timeoutSeconds, setTimeoutSeconds] = useState<number>(86_400);
+  const [timeoutSeconds, setTimeoutSeconds] = useState<number>(DEFAULT_CHALLENGE_TIMEOUT_SECONDS);
   const [bondTier, setBondTier] = useState<UsdcBondTierId | "custom">("casual");
   const [minBondUsdc, setMinBondUsdc] = useState("1");
   const [bountyUsdc, setBountyUsdc] = useState("0");
@@ -164,6 +177,25 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
     }
 
     try {
+      const deadlineMs = deadlineLocal ? new Date(deadlineLocal).getTime() : NaN;
+      const openingTs = Number.isFinite(deadlineMs) ? Math.floor(deadlineMs / 1000) : 0;
+      const nowTs = Math.floor(Date.now() / 1000);
+      if (openingTs <= nowTs) {
+        setFormError("Set a market deadline in the future. Answers open once that deadline passes.");
+        return;
+      }
+
+      if (referenceUrl.trim() && !normalizeReferenceUrl(referenceUrl)) {
+        setFormError("Reference URL must start with https:// or http://.");
+        return;
+      }
+
+      const formattedTitle = formatSelfContainedQuestionText({
+        title,
+        sourceUrl: referenceUrl,
+        deadlineUnixSeconds: openingTs,
+      });
+
       const outcomes =
         questionType === "single-select"
           ? outcomesText
@@ -173,7 +205,7 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
           : undefined;
       const { templateId, questionText } = encodeRealityQuestionText({
         type: questionType,
-        title,
+        title: formattedTitle,
         outcomes,
         category,
         language: "en",
@@ -191,7 +223,7 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
         templateId,
         questionText,
         timeout: timeoutSeconds,
-        openingTs: 0,
+        openingTs,
         nonce: BigInt(Date.now()),
         minBond,
         bounty,
@@ -230,9 +262,10 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
       setCreatedResult({
         questionId,
         txHash: tx.transactionHash ?? null,
-        title: title.trim(),
+        title: formattedTitle,
       });
       setTitle("");
+      setReferenceUrl("");
       void refreshMarkets();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Could not create prediction market.");
@@ -352,11 +385,49 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
                   type="text"
                   required
                   minLength={5}
-                  placeholder="Will …?"
+                  placeholder="Will this video/playlist reach …?"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                 />
               </label>
+
+              <div className="mt-predict-form-row">
+                <label className="modal-field">
+                  <span>Reference link (included on-chain for jurors)</span>
+                  <input
+                    type="url"
+                    placeholder="https://tv.creativeplatform.xyz/discover/…"
+                    value={referenceUrl}
+                    onChange={(e) => setReferenceUrl(e.target.value)}
+                  />
+                </label>
+
+                <label className="modal-field">
+                  <span>Market deadline (answers open at this time)</span>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={deadlineLocal}
+                    onChange={(e) => setDeadlineLocal(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              {title.trim() && deadlineLocal ? (
+                <p className="mt-predict-lede" role="status">
+                  <strong>On-chain question preview:</strong>{" "}
+                  {formatSelfContainedQuestionText({
+                    title,
+                    sourceUrl: referenceUrl,
+                    deadlineUnixSeconds: Math.floor(new Date(deadlineLocal).getTime() / 1000),
+                  })}{" "}
+                  (Opens{" "}
+                  {Number.isFinite(new Date(deadlineLocal).getTime())
+                    ? formatUtcDeadline(Math.floor(new Date(deadlineLocal).getTime() / 1000))
+                    : "invalid date"}{" "}
+                  · Challenge period {Math.round(timeoutSeconds / 3600)}h)
+                </p>
+              ) : null}
 
               <div className="mt-predict-form-row">
                 <label className="modal-field">

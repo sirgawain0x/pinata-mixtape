@@ -10,7 +10,9 @@ import {
   decodeRealityQuestionText,
   encodeAnswerBytes32,
   encodeRealityQuestionText,
+  formatSelfContainedQuestionText,
   formatUsdcUnits,
+  formatUtcDeadline,
   getRealityUsdcArbitrator,
   minBondRequired,
   NO_ANSWER_HEX,
@@ -157,6 +159,31 @@ test("buildSubmitAnswerCalls batches only USDC shortfall approval before submitA
   const submit = decodeFunctionData({ abi: REALITY_ERC20_ABI, data: calls[1].data! });
   assert.equal(submit.functionName, "submitAnswerERC20");
   assert.deepEqual(submit.args, [zeroHash, YES_ANSWER_HEX, BigInt(0), BigInt(1_000_000)]);
+});
+
+test("formatSelfContainedQuestionText embeds reference URL and exact UTC deadline idempotently", () => {
+  const jan1_2027_utc = Date.UTC(2027, 0, 1, 0, 0, 0) / 1000;
+  assert.equal(formatUtcDeadline(jan1_2027_utc), "January 1, 2027, 00:00 UTC");
+
+  const formatted = formatSelfContainedQuestionText({
+    title: "Will this video have at least 3 comments on Creative TV?",
+    sourceUrl: "https://tv.creativeplatform.xyz/discover/test-video",
+    deadlineUnixSeconds: jan1_2027_utc,
+  });
+  assert.equal(
+    formatted,
+    "Will this video have at least 3 comments on Creative TV (https://tv.creativeplatform.xyz/discover/test-video) before January 1, 2027, 00:00 UTC?",
+  );
+
+  // Calling twice does not duplicate the link or UTC deadline.
+  assert.equal(
+    formatSelfContainedQuestionText({
+      title: formatted,
+      sourceUrl: "https://tv.creativeplatform.xyz/discover/test-video",
+      deadlineUnixSeconds: jan1_2027_utc,
+    }),
+    formatted,
+  );
 });
 
 test("formats Reality.eth Base USDC question URL and claimWinnings params in reverse order", () => {
