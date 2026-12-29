@@ -3,7 +3,8 @@ import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { getCurrentCreator } from "../../../lib/auth";
 import { canViewMix } from "../../../lib/mixtape-access";
-import { appAbsoluteUrl, defaultOgImageUrl, serializeJsonLd } from "../../../lib/seo";
+import { appAbsoluteUrl, resolveOgImageUrl, serializeJsonLd } from "../../../lib/seo";
+import { resolveMixCoverDisplayUrl } from "../../../lib/mixtape-cover/cover-url";
 import MixtapePageFrame from "../../components/MixtapePageFrame";
 import PlaylistDetail from "../../components/PlaylistDetail";
 import { getMixBySlug } from "../../../lib/mixtapes";
@@ -24,7 +25,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const title = `${mix.title} · Mixtape`;
   const description = mix.description || mix.shareNote || `A curated mixtape with ${mix.tracks.length} tracks.`;
   const url = appAbsoluteUrl(`m/${mix.slug}`);
-  const ogImage = defaultOgImageUrl();
+  const ogImage = resolveOgImageUrl(resolveMixCoverDisplayUrl(mix.coverUrl));
   return {
     title,
     description,

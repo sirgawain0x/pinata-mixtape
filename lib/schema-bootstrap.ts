@@ -4,7 +4,7 @@
 import type { Client, ResultSet } from "@libsql/client";
 import { isTransientLibsqlError, type SqliteDb } from "./db";
 
-export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-29-v1";
+export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-30-v2-cover";
 
 const SCHEMA_META_DDL = `
   CREATE TABLE IF NOT EXISTS _schema_meta (
@@ -350,17 +350,111 @@ const PARTY_SESSIONS_DDL = `
     ON party_commands(session_code, seq);
 `;
 
+export const MIXTAPE_COVER_SCHEMA_DDL = `
+  CREATE TABLE IF NOT EXISTS paid_tx_receipts (
+    chain_id       INTEGER NOT NULL,
+    tx_hash        TEXT NOT NULL COLLATE NOCASE,
+    log_index      INTEGER NOT NULL,
+    feature        TEXT NOT NULL,
+    reference_id   TEXT NOT NULL,
+    wallet_address TEXT NOT NULL COLLATE NOCASE,
+    token_address  TEXT NOT NULL COLLATE NOCASE,
+    amount_wei     TEXT NOT NULL,
+    block_number   INTEGER NOT NULL,
+    block_time_sec INTEGER NOT NULL,
+    claimed_at     INTEGER NOT NULL,
+    PRIMARY KEY (chain_id, tx_hash, log_index)
+  );
+
+  CREATE TABLE IF NOT EXISTS mixtape_cover_quotes (
+    quote_id          TEXT PRIMARY KEY,
+    creator_id        INTEGER NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+    wallet_address    TEXT NOT NULL COLLATE NOCASE,
+    chain_id          INTEGER NOT NULL,
+    token_address     TEXT NOT NULL COLLATE NOCASE,
+    treasury_address  TEXT NOT NULL COLLATE NOCASE,
+    action            TEXT NOT NULL CHECK (action IN ('generate')),
+    amount_wei        TEXT NOT NULL,
+    start_block       INTEGER NOT NULL,
+    created_at_sec    INTEGER NOT NULL,
+    expires_at_sec    INTEGER NOT NULL,
+    submitted_tx_hash TEXT COLLATE NOCASE,
+    submitted_at_sec  INTEGER,
+    submitted_prompt  TEXT,
+    submitted_title   TEXT,
+    created_at        INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_cover_quotes_wallet
+    ON mixtape_cover_quotes(wallet_address, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS mixtape_cover_jobs (
+    job_id                  TEXT PRIMARY KEY,
+    quote_id                TEXT NOT NULL UNIQUE REFERENCES mixtape_cover_quotes(quote_id),
+    creator_id              INTEGER NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+    wallet_address          TEXT NOT NULL COLLATE NOCASE,
+    chain_id                INTEGER NOT NULL,
+    token_address           TEXT NOT NULL COLLATE NOCASE,
+    treasury_address        TEXT NOT NULL COLLATE NOCASE,
+    action                  TEXT NOT NULL CHECK (action IN ('generate')),
+    amount_wei              TEXT NOT NULL,
+    tx_hash                 TEXT NOT NULL COLLATE NOCASE,
+    log_index               INTEGER NOT NULL,
+    prompt                  TEXT NOT NULL DEFAULT '',
+    title                   TEXT NOT NULL DEFAULT '',
+    status                  TEXT NOT NULL CHECK (
+                              status IN ('paid', 'running', 'succeeded', 'failed_retryable', 'failed_exhausted')
+                            ),
+    retry_count             INTEGER NOT NULL DEFAULT 0,
+    max_retries             INTEGER NOT NULL DEFAULT 3,
+    uncertain_timeout_count INTEGER NOT NULL DEFAULT 0,
+    max_uncertain_timeouts  INTEGER NOT NULL DEFAULT 1,
+    lease_owner             TEXT,
+    lease_expires_at        INTEGER,
+    lease_fencing_token     INTEGER NOT NULL DEFAULT 0,
+    last_error_code         TEXT,
+    last_error_msg          TEXT,
+    draft_mime_type         TEXT,
+    draft_sha256            TEXT,
+    draft_expires_at        INTEGER,
+    commit_status           TEXT NOT NULL DEFAULT 'none' CHECK (
+                              commit_status IN ('none', 'committing', 'committed')
+                            ),
+    commit_lease_owner      TEXT,
+    commit_lease_expires_at INTEGER,
+    grove_uri               TEXT,
+    grove_storage_key       TEXT,
+    grove_url               TEXT,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL,
+    UNIQUE (chain_id, tx_hash, log_index)
+  );
+  CREATE INDEX IF NOT EXISTS idx_cover_jobs_wallet_status
+    ON mixtape_cover_jobs(wallet_address, status, commit_status, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS mixtape_cover_drafts (
+    job_id        TEXT PRIMARY KEY REFERENCES mixtape_cover_jobs(job_id) ON DELETE CASCADE,
+    fencing_token INTEGER NOT NULL,
+    mime_type     TEXT NOT NULL,
+    sha256        TEXT NOT NULL,
+    image_base64  TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+  );
+`;
+
 export function bootstrapSqlite(database: SqliteDb): void {
   database.exec(MIX_SCHEMA_DDL);
   database.exec(STATION_SCHEMA_DDL);
   database.exec(PLAYLIST_DRAFT_PAYMENTS_DDL);
   database.exec(PARTY_SESSIONS_DDL);
+  database.exec(MIXTAPE_COVER_SCHEMA_DDL);
 
   const mixColumns = database.prepare("PRAGMA table_info(mixes)").all() as { name: string }[];
   for (const [name, definition] of [
     ["creators", "TEXT NOT NULL DEFAULT '[]'"],
     ["genre", "TEXT NOT NULL DEFAULT ''"],
-    ["source_url", "TEXT NOT NULL DEFAULT ''"]
+    ["source_url", "TEXT NOT NULL DEFAULT ''"],
+    ["cover_url", "TEXT"]
   ]) {
     if (!mixColumns.some((column) => column.name === name)) {
       try {
@@ -410,6 +504,16 @@ export function bootstrapSqlite(database: SqliteDb): void {
   }
   try {
     database.exec(`ALTER TABLE creators ADD COLUMN metoken_address TEXT`);
+  } catch {
+    // exists
+  }
+  try {
+    database.exec(`ALTER TABLE mixtape_cover_quotes ADD COLUMN submitted_prompt TEXT`);
+  } catch {
+    // exists
+  }
+  try {
+    database.exec(`ALTER TABLE mixtape_cover_quotes ADD COLUMN submitted_title TEXT`);
   } catch {
     // exists
   }
@@ -513,21 +617,24 @@ export async function bootstrapLibsql(client: Client): Promise<void> {
       STATION_SCHEMA_DDL +
       PLAYLIST_DRAFT_PAYMENTS_DDL +
       PARTY_SESSIONS_DDL +
+      MIXTAPE_COVER_SCHEMA_DDL +
       SCHEMA_META_DDL
   );
 
-  const [mixInfo, songInfo, momentInfo, creatorInfo] = await Promise.all([
+  const [mixInfo, songInfo, momentInfo, creatorInfo, coverQuoteInfo] = await Promise.all([
     client.execute("PRAGMA table_info(mixes)"),
     client.execute("PRAGMA table_info(songs)"),
     client.execute("PRAGMA table_info(mix_moments)"),
-    client.execute("PRAGMA table_info(creators)")
+    client.execute("PRAGMA table_info(creators)"),
+    client.execute("PRAGMA table_info(mixtape_cover_quotes)")
   ]);
 
   const existingColumns: Record<string, Set<string>> = {
     mixes: columnNamesFromPragma(mixInfo),
     songs: columnNamesFromPragma(songInfo),
     mix_moments: columnNamesFromPragma(momentInfo),
-    creators: columnNamesFromPragma(creatorInfo)
+    creators: columnNamesFromPragma(creatorInfo),
+    mixtape_cover_quotes: columnNamesFromPragma(coverQuoteInfo)
   };
 
   const ensureColumn = async (table: keyof typeof existingColumns, column: string, definition: string) => {
@@ -547,6 +654,7 @@ export async function bootstrapLibsql(client: Client): Promise<void> {
     ["creators", "TEXT NOT NULL DEFAULT '[]'"],
     ["genre", "TEXT NOT NULL DEFAULT ''"],
     ["source_url", "TEXT NOT NULL DEFAULT ''"],
+    ["cover_url", "TEXT"],
     ["is_public", "INTEGER NOT NULL DEFAULT 1"],
     ["slug", "TEXT"],
     ["published_at", "TEXT"],
@@ -557,6 +665,8 @@ export async function bootstrapLibsql(client: Client): Promise<void> {
 
   await ensureColumn("mix_moments", "segment_id", "INTEGER");
   await ensureColumn("creators", "metoken_address", "TEXT");
+  await ensureColumn("mixtape_cover_quotes", "submitted_prompt", "TEXT");
+  await ensureColumn("mixtape_cover_quotes", "submitted_title", "TEXT");
 
   for (const [name, definition] of [
     ["musicbrainz_id", "TEXT"],

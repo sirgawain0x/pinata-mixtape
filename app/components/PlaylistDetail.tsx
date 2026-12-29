@@ -195,7 +195,7 @@ export default function PlaylistDetail({
         </div>
         <div className="mt-album-info">
           <div className="mt-album-art">
-            <PlaylistArt id={mix.id} title={mix.title} />
+            <PlaylistArt id={mix.id} title={mix.title} coverUrl={mix.coverUrl} />
           </div>
           <div className="mt-album-copy">
             <p className="mt-kicker">{mix.genre || mix.vibe || "PLAYLIST"}</p>

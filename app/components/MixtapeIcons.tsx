@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import Image from "next/image";
+import { resolveMixCoverDisplayUrl } from "../../lib/mixtape-cover/cover-url";
 
 export function MixtapeMark({ small = false }: { small?: boolean }) {
   return <span className={`mt-mark ${small ? "mt-mark-small" : ""}`} aria-hidden="true">
@@ -19,10 +20,22 @@ export function MixtapeIcon({ name }: { name: "playlist" | "post" | "track" | "s
 }
 
 /** Original typography-based covers for playlists without uploaded artwork. */
-export function PlaylistArt({ title, id, compact = false }: { title: string; id: number; compact?: boolean }) {
+export function PlaylistArt({
+  title,
+  id,
+  coverUrl,
+  compact = false
+}: {
+  title: string;
+  id: number;
+  coverUrl?: string;
+  compact?: boolean;
+}) {
   const hue = ((id * 67) % 360);
+  const resolvedCover = resolveMixCoverDisplayUrl(coverUrl);
   return <span className={`mt-art ${compact ? "mt-art-compact" : ""}`} style={{ "--cover-hue": hue } as CSSProperties} aria-hidden="true">
     <span className="mt-art-rings"/><span className="mt-art-letter">{title.slice(0, 1).toUpperCase()}</span>
     <span className="mt-art-label">CREATIVE<br/>MIXTAPE</span>
+    {resolvedCover ? <img src={resolvedCover} alt="" className="mt-art-img" /> : null}
   </span>;
 }

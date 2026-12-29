@@ -27,6 +27,7 @@ import MusicBrainzLookup, { type MbRecording } from "./MusicBrainzLookup";
 import YoutubeSongSearch, { type YoutubeSongMatch } from "./YoutubeSongSearch";
 import TrackPreview from "./TrackPreview";
 import DesignDialog from "./DesignDialog";
+import MixtapeCoverStudio from "./MixtapeCoverStudio";
 
 const APP_BASE = "/app";
 
@@ -166,6 +167,7 @@ export default function MixtapeEditor({
   const [vibe, setVibe] = useState(source?.vibe ?? "");
   const [useCase, setUseCase] = useState(source?.useCase ?? "");
   const [djPersona, setDjPersona] = useState(source?.djPersona || "Velvet Static");
+  const [coverUrl, setCoverUrl] = useState(source?.coverUrl ?? "");
   const [isPublic, setIsPublic] = useState(source?.isPublic ?? true);
   const [slug, setSlug] = useState(source?.slug ?? "");
   const [tracks, setTracks] = useState<EditorFormTrack[]>(
@@ -564,6 +566,7 @@ export default function MixtapeEditor({
         vibe,
         useCase,
         djPersona,
+        coverUrl,
         isPublic,
         slug: slug.trim() || undefined,
         publish: isPublic,
@@ -703,6 +706,28 @@ export default function MixtapeEditor({
             value={description}
           />
         </label>
+
+        <details className="editor-disclosure">
+          <summary>
+            <span>Cover art (optional · CRTVAI)</span>
+            {coverUrl ? <span className="editor-disclosure-meta">Cover attached</span> : null}
+          </summary>
+          <div className="editor-disclosure-body">
+            <MixtapeCoverStudio
+              title={title}
+              currentCoverUrl={coverUrl}
+              onUseCover={({ groveUri }) => setCoverUrl(groveUri)}
+            />
+            {coverUrl ? (
+              <div className="mt-cover-attached">
+                <span className="editor-field-hint">Attached cover: {coverUrl}</span>
+                <button type="button" onClick={() => setCoverUrl("")}>
+                  Remove cover
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </details>
 
         <details
           className="editor-disclosure"

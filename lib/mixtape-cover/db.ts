@@ -1,0 +1,966 @@
+import { randomUUID } from "node:crypto";
+import type { Hex } from "viem";
+import { dbReady, getLibsqlClient, getSqliteDatabase, useLibsql } from "../db";
+import { sqlAll, sqlGet, sqlRun, txGet, txRun, withWriteTransaction } from "../sql-bridge";
+import type { CoverCommitStatus, CoverJobStatus, CoverJobSummary } from "./types";
+
+function isConstraintError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const code = (error as { code?: string })?.code ?? "";
+  return (
+    code.startsWith("SQLITE_CONSTRAINT") ||
+    message.includes("UNIQUE constraint failed") ||
+    message.includes("PRIMARY KEY constraint failed")
+  );
+}
+
+function isBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const code = (error as { code?: string })?.code ?? "";
+  return (
+    code === "SQLITE_BUSY" ||
+    code === "SQLITE_LOCKED" ||
+    message.includes("SQLITE_BUSY") ||
+    message.includes("database is locked")
+  );
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export type CoverQuoteRow = {
+  quote_id: string;
+  creator_id: number;
+  wallet_address: string;
+  chain_id: number;
+  token_address: string;
+  treasury_address: string;
+  action: "generate";
+  amount_wei: string;
+  start_block: number;
+  created_at_sec: number;
+  expires_at_sec: number;
+  submitted_tx_hash: string | null;
+  submitted_at_sec: number | null;
+  created_at: number;
+};
+
+export type CoverJobRow = {
+  job_id: string;
+  quote_id: string;
+  creator_id: number;
+  wallet_address: string;
+  chain_id: number;
+  token_address: string;
+  treasury_address: string;
+  action: "generate";
+  amount_wei: string;
+  tx_hash: string;
+  log_index: number;
+  prompt: string;
+  title: string;
+  status: CoverJobStatus;
+  retry_count: number;
+  max_retries: number;
+  uncertain_timeout_count: number;
+  max_uncertain_timeouts: number;
+  lease_owner: string | null;
+  lease_expires_at: number | null;
+  lease_fencing_token: number;
+  last_error_code: string | null;
+  last_error_msg: string | null;
+  draft_mime_type: string | null;
+  draft_sha256: string | null;
+  draft_expires_at: number | null;
+  commit_status: CoverCommitStatus;
+  commit_lease_owner: string | null;
+  commit_lease_expires_at: number | null;
+  grove_uri: string | null;
+  grove_storage_key: string | null;
+  grove_url: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+export type CoverDraftRow = {
+  job_id: string;
+  wallet_address: string;
+  status: CoverJobStatus;
+  fencing_token: number;
+  mime_type: string;
+  sha256: string;
+  image_base64: string;
+  expires_at: number;
+};
+
+export function toCoverJobSummary(row: CoverJobRow, nowMs = Date.now()): CoverJobSummary {
+  const leaseExpired =
+    row.status === "running" && (row.lease_expires_at === null || row.lease_expires_at <= nowMs);
+  const canRetry =
+    (row.status === "paid" || row.status === "failed_retryable" || leaseExpired) &&
+    row.retry_count < row.max_retries &&
+    row.uncertain_timeout_count < row.max_uncertain_timeouts;
+
+  return {
+    jobId: row.job_id,
+    quoteId: row.quote_id,
+    chainId: row.chain_id,
+    action: row.action,
+    amountWei: row.amount_wei,
+    txHash: row.tx_hash.toLowerCase() as Hex,
+    status: row.status,
+    retryCount: row.retry_count,
+    maxRetries: row.max_retries,
+    uncertainTimeoutCount: row.uncertain_timeout_count,
+    maxUncertainTimeouts: row.max_uncertain_timeouts,
+    canRetry,
+    commitStatus: row.commit_status,
+    previewUrl:
+      row.status === "succeeded"
+        ? `/app/api/mixtape-cover/jobs/${encodeURIComponent(row.job_id)}/preview`
+        : null,
+    groveUri: row.grove_uri,
+    groveUrl: row.grove_url,
+    groveStorageKey: row.grove_storage_key,
+    prompt: row.prompt,
+    title: row.title,
+    lastErrorCode: row.last_error_code,
+    lastErrorMsg: row.last_error_msg,
+    updatedAt: row.updated_at
+  };
+}
+
+export async function createCoverQuote(input: {
+  creatorId: number;
+  walletAddress: string;
+  chainId: number;
+  tokenAddress: string;
+  treasuryAddress: string;
+  amountWei: string;
+  startBlock: number;
+  createdAtSec: number;
+  expiresAtSec: number;
+  nowMs?: number;
+}): Promise<CoverQuoteRow> {
+  const quoteId = randomUUID();
+  const nowMs = input.nowMs ?? Date.now();
+  await sqlRun(
+    `INSERT INTO mixtape_cover_quotes (
+      quote_id, creator_id, wallet_address, chain_id, token_address, treasury_address,
+      action, amount_wei, start_block, created_at_sec, expires_at_sec, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?)`,
+    [
+      quoteId,
+      input.creatorId,
+      input.walletAddress.toLowerCase(),
+      input.chainId,
+      input.tokenAddress.toLowerCase(),
+      input.treasuryAddress.toLowerCase(),
+      input.amountWei,
+      input.startBlock,
+      input.createdAtSec,
+      input.expiresAtSec,
+      nowMs
+    ]
+  );
+  const row = await sqlGet<CoverQuoteRow>(
+    "SELECT * FROM mixtape_cover_quotes WHERE quote_id = ?",
+    [quoteId]
+  );
+  if (!row) throw new Error("Failed to persist cover quote.");
+  return row;
+}
+
+export async function getCoverQuoteForWallet(
+  quoteId: string,
+  walletAddress: string
+): Promise<CoverQuoteRow | null> {
+  const row = await sqlGet<CoverQuoteRow>(
+    "SELECT * FROM mixtape_cover_quotes WHERE quote_id = ? AND wallet_address = ?",
+    [quoteId, walletAddress.toLowerCase()]
+  );
+  return row ?? null;
+}
+
+/**
+ * Records a user-broadcast txHash before quote expiry so late confirmations stay recoverable.
+ */
+export async function recordQuoteSubmittedTx(params: {
+  quoteId: string;
+  walletAddress: string;
+  txHash: string;
+  nowSec: number;
+}): Promise<{ recorded: boolean; quote: CoverQuoteRow | null }> {
+  const normalizedHash = params.txHash.toLowerCase();
+  const result = await sqlRun(
+    `UPDATE mixtape_cover_quotes
+        SET submitted_tx_hash = ?,
+            submitted_at_sec = ?
+      WHERE quote_id = ?
+        AND wallet_address = ?
+        AND ? <= expires_at_sec
+        AND (submitted_tx_hash IS NULL OR submitted_tx_hash = ?)`,
+    [
+      normalizedHash,
+      params.nowSec,
+      params.quoteId,
+      params.walletAddress.toLowerCase(),
+      params.nowSec,
+      normalizedHash
+    ]
+  );
+  const quote = await getCoverQuoteForWallet(params.quoteId, params.walletAddress);
+  return { recorded: result.changes === 1, quote };
+}
+
+export type ClaimPaidJobResult =
+  | { outcome: "claimed" | "existing"; job: CoverJobRow }
+  | { outcome: "conflict"; code: "TX_ALREADY_USED" | "QUOTE_ALREADY_CLAIMED"; message: string };
+
+/**
+ * Atomically claims a verified ERC-20 Transfer log across ALL paid features using
+ * `paid_tx_receipts` PRIMARY KEY (chain_id, tx_hash, log_index) and checks existing
+ * `playlist_ai_orders` receipts to block cross-feature replay.
+ */
+export async function claimPaidCoverJob(params: {
+  quote: CoverQuoteRow;
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  blockTimeSec: number;
+  prompt: string;
+  title: string;
+  maxRetries: number;
+  maxUncertainTimeouts: number;
+  nowMs?: number;
+}): Promise<ClaimPaidJobResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const normalizedTx = params.txHash.toLowerCase();
+  const wallet = params.quote.wallet_address.toLowerCase();
+  const legacyOrderTxKey = `${normalizedTx}:${params.logIndex}`;
+  const candidateJobId = randomUUID();
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await dbReady();
+      if (useLibsql()) {
+        const tx = await getLibsqlClient().transaction("write");
+        let settled = false;
+        try {
+          const existingByTx = await txGet<CoverJobRow>(
+            tx,
+            `SELECT * FROM mixtape_cover_jobs
+              WHERE chain_id = ? AND tx_hash = ? AND log_index = ?`,
+            [params.quote.chain_id, normalizedTx, params.logIndex]
+          );
+          if (existingByTx) {
+            await tx.rollback();
+            settled = true;
+            if (
+              existingByTx.wallet_address.toLowerCase() === wallet &&
+              existingByTx.quote_id === params.quote.quote_id
+            ) {
+              return { outcome: "existing", job: existingByTx };
+            }
+            return {
+              outcome: "conflict",
+              code: "TX_ALREADY_USED",
+              message: "This transaction has already been claimed."
+            };
+          }
+
+          const existingByQuote = await txGet<CoverJobRow>(
+            tx,
+            "SELECT * FROM mixtape_cover_jobs WHERE quote_id = ?",
+            [params.quote.quote_id]
+          );
+          if (existingByQuote) {
+            await tx.rollback();
+            settled = true;
+            return {
+              outcome: "conflict",
+              code: "QUOTE_ALREADY_CLAIMED",
+              message: "This quote has already been paid with a different transaction."
+            };
+          }
+
+          const existingLedger = await txGet<{ feature: string }>(
+            tx,
+            "SELECT feature FROM paid_tx_receipts WHERE chain_id = ? AND tx_hash = ? AND log_index = ?",
+            [params.quote.chain_id, normalizedTx, params.logIndex]
+          );
+          if (existingLedger) {
+            await tx.rollback();
+            settled = true;
+            return {
+              outcome: "conflict",
+              code: "TX_ALREADY_USED",
+              message: "This payment transaction was already used by another Mixtape feature."
+            };
+          }
+
+          const existingPlaylistOrder = await txGet<{ id: string }>(
+            tx,
+            "SELECT id FROM playlist_ai_orders WHERE LOWER(tx) = ?",
+            [legacyOrderTxKey]
+          );
+          if (existingPlaylistOrder) {
+            await tx.rollback();
+            settled = true;
+            return {
+              outcome: "conflict",
+              code: "TX_ALREADY_USED",
+              message: "This payment transaction was already used for a playlist AI request."
+            };
+          }
+
+          // Insert into canonical cross-feature ledger first to hold the PK lock.
+          await txRun(
+            tx,
+            `INSERT INTO paid_tx_receipts (
+              chain_id, tx_hash, log_index, feature, reference_id,
+              wallet_address, token_address, amount_wei, block_number, block_time_sec, claimed_at
+            ) VALUES (?, ?, ?, 'mixtape_cover', ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              params.quote.chain_id,
+              normalizedTx,
+              params.logIndex,
+              candidateJobId,
+              wallet,
+              params.quote.token_address.toLowerCase(),
+              params.quote.amount_wei,
+              params.blockNumber,
+              params.blockTimeSec,
+              nowMs
+            ]
+          );
+
+          await txRun(
+            tx,
+            `INSERT INTO mixtape_cover_jobs (
+              job_id, quote_id, creator_id, wallet_address, chain_id, token_address, treasury_address,
+              action, amount_wei, tx_hash, log_index, prompt, title, status,
+              retry_count, max_retries, uncertain_timeout_count, max_uncertain_timeouts,
+              lease_fencing_token, commit_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?, 'paid', 0, ?, 0, ?, 0, 'none', ?, ?)`,
+            [
+              candidateJobId,
+              params.quote.quote_id,
+              params.quote.creator_id,
+              wallet,
+              params.quote.chain_id,
+              params.quote.token_address.toLowerCase(),
+              params.quote.treasury_address.toLowerCase(),
+              params.quote.amount_wei,
+              normalizedTx,
+              params.logIndex,
+              params.prompt,
+              params.title,
+              params.maxRetries,
+              params.maxUncertainTimeouts,
+              nowMs,
+              nowMs
+            ]
+          );
+
+          const inserted = await txGet<CoverJobRow>(
+            tx,
+            "SELECT * FROM mixtape_cover_jobs WHERE job_id = ?",
+            [candidateJobId]
+          );
+          if (!inserted) {
+            await tx.rollback();
+            settled = true;
+            throw new Error("Failed to read claimed cover job.");
+          }
+          await tx.commit();
+          settled = true;
+          return { outcome: "claimed", job: inserted };
+        } finally {
+          if (!settled) {
+            await tx.rollback().catch(() => {});
+          }
+          tx.close();
+        }
+      }
+
+      const db = getSqliteDatabase();
+      let outcome: ClaimPaidJobResult | null = null;
+      const runTx = db.transaction(() => {
+        const existingByTx = db
+          .prepare(
+            `SELECT * FROM mixtape_cover_jobs
+              WHERE chain_id = ? AND tx_hash = ? AND log_index = ?`
+          )
+          .get(params.quote.chain_id, normalizedTx, params.logIndex) as CoverJobRow | undefined;
+
+        if (existingByTx) {
+          if (
+            existingByTx.wallet_address.toLowerCase() === wallet &&
+            existingByTx.quote_id === params.quote.quote_id
+          ) {
+            outcome = { outcome: "existing", job: existingByTx };
+            return;
+          }
+          outcome = {
+            outcome: "conflict",
+            code: "TX_ALREADY_USED",
+            message: "This transaction has already been claimed."
+          };
+          return;
+        }
+
+        const existingByQuote = db
+          .prepare("SELECT * FROM mixtape_cover_jobs WHERE quote_id = ?")
+          .get(params.quote.quote_id) as CoverJobRow | undefined;
+        if (existingByQuote) {
+          outcome = {
+            outcome: "conflict",
+            code: "QUOTE_ALREADY_CLAIMED",
+            message: "This quote has already been paid with a different transaction."
+          };
+          return;
+        }
+
+        const existingLedger = db
+          .prepare(
+            "SELECT feature FROM paid_tx_receipts WHERE chain_id = ? AND tx_hash = ? AND log_index = ?"
+          )
+          .get(params.quote.chain_id, normalizedTx, params.logIndex) as
+          | { feature: string }
+          | undefined;
+        if (existingLedger) {
+          outcome = {
+            outcome: "conflict",
+            code: "TX_ALREADY_USED",
+            message: "This payment transaction was already used by another Mixtape feature."
+          };
+          return;
+        }
+
+        const existingPlaylistOrder = db
+          .prepare("SELECT id FROM playlist_ai_orders WHERE LOWER(tx) = ?")
+          .get(legacyOrderTxKey) as { id: string } | undefined;
+        if (existingPlaylistOrder) {
+          outcome = {
+            outcome: "conflict",
+            code: "TX_ALREADY_USED",
+            message: "This payment transaction was already used for a playlist AI request."
+          };
+          return;
+        }
+
+        // Insert into canonical cross-feature ledger first to hold the PK lock.
+        db.prepare(
+          `INSERT INTO paid_tx_receipts (
+            chain_id, tx_hash, log_index, feature, reference_id,
+            wallet_address, token_address, amount_wei, block_number, block_time_sec, claimed_at
+          ) VALUES (?, ?, ?, 'mixtape_cover', ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          params.quote.chain_id,
+          normalizedTx,
+          params.logIndex,
+          candidateJobId,
+          wallet,
+          params.quote.token_address.toLowerCase(),
+          params.quote.amount_wei,
+          params.blockNumber,
+          params.blockTimeSec,
+          nowMs
+        );
+
+        db.prepare(
+          `INSERT INTO mixtape_cover_jobs (
+            job_id, quote_id, creator_id, wallet_address, chain_id, token_address, treasury_address,
+            action, amount_wei, tx_hash, log_index, prompt, title, status,
+            retry_count, max_retries, uncertain_timeout_count, max_uncertain_timeouts,
+            lease_fencing_token, commit_status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?, 'paid', 0, ?, 0, ?, 0, 'none', ?, ?)`
+        ).run(
+          candidateJobId,
+          params.quote.quote_id,
+          params.quote.creator_id,
+          wallet,
+          params.quote.chain_id,
+          params.quote.token_address.toLowerCase(),
+          params.quote.treasury_address.toLowerCase(),
+          params.quote.amount_wei,
+          normalizedTx,
+          params.logIndex,
+          params.prompt,
+          params.title,
+          params.maxRetries,
+          params.maxUncertainTimeouts,
+          nowMs,
+          nowMs
+        );
+
+        const inserted = db
+          .prepare("SELECT * FROM mixtape_cover_jobs WHERE job_id = ?")
+          .get(candidateJobId) as CoverJobRow;
+        outcome = { outcome: "claimed", job: inserted };
+      });
+      runTx.immediate();
+      if (!outcome) throw new Error("Transaction completed without claim outcome.");
+      return outcome;
+    } catch (error) {
+      if (isConstraintError(error)) {
+        const existingByTx = await sqlGet<CoverJobRow>(
+          `SELECT * FROM mixtape_cover_jobs
+            WHERE chain_id = ? AND tx_hash = ? AND log_index = ?`,
+          [params.quote.chain_id, normalizedTx, params.logIndex]
+        );
+        if (
+          existingByTx &&
+          existingByTx.wallet_address.toLowerCase() === wallet &&
+          existingByTx.quote_id === params.quote.quote_id
+        ) {
+          return { outcome: "existing", job: existingByTx };
+        }
+        return {
+          outcome: "conflict",
+          code: "TX_ALREADY_USED",
+          message: "This payment transaction has already been claimed."
+        };
+      }
+      if (isBusyError(error) && attempt < 5) {
+        await sleep(10 + Math.floor(Math.random() * 30));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  return {
+    outcome: "conflict",
+    code: "TX_ALREADY_USED",
+    message: "Concurrent payment claim conflict. Please retry."
+  };
+}
+
+export async function getCoverJobForWallet(
+  jobId: string,
+  walletAddress: string
+): Promise<CoverJobRow | null> {
+  const row = await sqlGet<CoverJobRow>(
+    "SELECT * FROM mixtape_cover_jobs WHERE job_id = ? AND wallet_address = ?",
+    [jobId, walletAddress.toLowerCase()]
+  );
+  return row ?? null;
+}
+
+export type AcquireLeaseResult =
+  | { acquired: true; job: CoverJobRow }
+  | {
+      acquired: false;
+      reason: "not_found" | "already_succeeded" | "in_progress" | "exhausted";
+      job?: CoverJobRow;
+    };
+
+export async function acquireCoverJobLease(params: {
+  jobId: string;
+  walletAddress: string;
+  leaseOwner: string;
+  leaseTtlMs: number;
+  nowMs?: number;
+  prompt?: string;
+  title?: string;
+}): Promise<AcquireLeaseResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const leaseExpiresAt = nowMs + params.leaseTtlMs;
+  const wallet = params.walletAddress.toLowerCase();
+
+  const updated = await sqlGet<CoverJobRow>(
+    `UPDATE mixtape_cover_jobs
+        SET status = 'running',
+            lease_owner = ?,
+            lease_expires_at = ?,
+            lease_fencing_token = lease_fencing_token + 1,
+            retry_count = retry_count + 1,
+            prompt = COALESCE(NULLIF(?, ''), prompt),
+            title = COALESCE(NULLIF(?, ''), title),
+            updated_at = ?
+      WHERE job_id = ?
+        AND wallet_address = ?
+        AND retry_count < max_retries
+        AND uncertain_timeout_count < max_uncertain_timeouts
+        AND (
+          status IN ('paid', 'failed_retryable')
+          OR (status = 'running' AND COALESCE(lease_expires_at, 0) <= ?)
+        )
+      RETURNING *`,
+    [
+      params.leaseOwner,
+      leaseExpiresAt,
+      params.prompt?.trim() ?? "",
+      params.title?.trim() ?? "",
+      nowMs,
+      params.jobId,
+      wallet,
+      nowMs
+    ]
+  );
+
+  if (updated) {
+    return { acquired: true, job: updated };
+  }
+
+  const existing = await getCoverJobForWallet(params.jobId, wallet);
+  if (!existing) return { acquired: false, reason: "not_found" };
+  if (existing.status === "succeeded") {
+    return { acquired: false, reason: "already_succeeded", job: existing };
+  }
+  if (existing.status === "running" && (existing.lease_expires_at ?? 0) > nowMs) {
+    return { acquired: false, reason: "in_progress", job: existing };
+  }
+  return { acquired: false, reason: "exhausted", job: existing };
+}
+
+export async function renewCoverJobLease(params: {
+  jobId: string;
+  leaseOwner: string;
+  fencingToken: number;
+  leaseTtlMs: number;
+  nowMs?: number;
+}): Promise<boolean> {
+  const nowMs = params.nowMs ?? Date.now();
+  const result = await sqlRun(
+    `UPDATE mixtape_cover_jobs
+        SET lease_expires_at = ?,
+            updated_at = ?
+      WHERE job_id = ?
+        AND status = 'running'
+        AND lease_owner = ?
+        AND lease_fencing_token = ?`,
+    [nowMs + params.leaseTtlMs, nowMs, params.jobId, params.leaseOwner, params.fencingToken]
+  );
+  return result.changes === 1;
+}
+
+/**
+ * Persists generated image bytes in private durable storage and marks the job succeeded
+ * in one fenced transaction. A stale worker whose fencing token was superseded cannot overwrite.
+ */
+export async function completeCoverJobWithDraft(params: {
+  jobId: string;
+  fencingToken: number;
+  mimeType: string;
+  imageBase64: string;
+  sha256: string;
+  draftExpiresAt: number;
+  nowMs?: number;
+}): Promise<{ saved: boolean; job?: CoverJobRow }> {
+  const nowMs = params.nowMs ?? Date.now();
+  let saved = false;
+  let updatedJob: CoverJobRow | undefined;
+
+  await withWriteTransaction({
+    sqlite: () => {
+      const db = getSqliteDatabase();
+      const res = db
+        .prepare(
+          `UPDATE mixtape_cover_jobs
+              SET status = 'succeeded',
+                  lease_owner = NULL,
+                  lease_expires_at = NULL,
+                  last_error_code = NULL,
+                  last_error_msg = NULL,
+                  draft_mime_type = ?,
+                  draft_sha256 = ?,
+                  draft_expires_at = ?,
+                  updated_at = ?
+            WHERE job_id = ?
+              AND status = 'running'
+              AND lease_fencing_token = ?`
+        )
+        .run(
+          params.mimeType,
+          params.sha256,
+          params.draftExpiresAt,
+          nowMs,
+          params.jobId,
+          params.fencingToken
+        );
+
+      if (res.changes !== 1) return;
+
+      db.prepare(
+        `INSERT INTO mixtape_cover_drafts (
+          job_id, fencing_token, mime_type, sha256, image_base64, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+          fencing_token = excluded.fencing_token,
+          mime_type = excluded.mime_type,
+          sha256 = excluded.sha256,
+          image_base64 = excluded.image_base64,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at`
+      ).run(
+        params.jobId,
+        params.fencingToken,
+        params.mimeType,
+        params.sha256,
+        params.imageBase64,
+        nowMs,
+        params.draftExpiresAt
+      );
+
+      updatedJob = db
+        .prepare("SELECT * FROM mixtape_cover_jobs WHERE job_id = ?")
+        .get(params.jobId) as CoverJobRow | undefined;
+      saved = true;
+    },
+    libsql: async (tx) => {
+      const res = await txRun(
+        tx,
+        `UPDATE mixtape_cover_jobs
+            SET status = 'succeeded',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                last_error_code = NULL,
+                last_error_msg = NULL,
+                draft_mime_type = ?,
+                draft_sha256 = ?,
+                draft_expires_at = ?,
+                updated_at = ?
+          WHERE job_id = ?
+            AND status = 'running'
+            AND lease_fencing_token = ?`,
+        [
+          params.mimeType,
+          params.sha256,
+          params.draftExpiresAt,
+          nowMs,
+          params.jobId,
+          params.fencingToken
+        ]
+      );
+
+      if (res.changes !== 1) return;
+
+      await txRun(
+        tx,
+        `INSERT INTO mixtape_cover_drafts (
+          job_id, fencing_token, mime_type, sha256, image_base64, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+          fencing_token = excluded.fencing_token,
+          mime_type = excluded.mime_type,
+          sha256 = excluded.sha256,
+          image_base64 = excluded.image_base64,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at`,
+        [
+          params.jobId,
+          params.fencingToken,
+          params.mimeType,
+          params.sha256,
+          params.imageBase64,
+          nowMs,
+          params.draftExpiresAt
+        ]
+      );
+
+      updatedJob = await txGet<CoverJobRow>(
+        tx,
+        "SELECT * FROM mixtape_cover_jobs WHERE job_id = ?",
+        [params.jobId]
+      );
+      saved = true;
+    }
+  });
+
+  return { saved, job: updatedJob };
+}
+
+export async function failCoverJob(params: {
+  jobId: string;
+  fencingToken: number;
+  errorCode: string;
+  errorMessage: string;
+  isUncertainTimeout: boolean;
+  nowMs?: number;
+}): Promise<{ updated: boolean; job?: CoverJobRow }> {
+  const nowMs = params.nowMs ?? Date.now();
+  const incTimeout = params.isUncertainTimeout ? 1 : 0;
+
+  const updatedJob = await sqlGet<CoverJobRow>(
+    `UPDATE mixtape_cover_jobs
+        SET uncertain_timeout_count = uncertain_timeout_count + ?,
+            status = CASE
+              WHEN retry_count >= max_retries
+                OR (uncertain_timeout_count + ?) >= max_uncertain_timeouts
+              THEN 'failed_exhausted'
+              ELSE 'failed_retryable'
+            END,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            last_error_code = ?,
+            last_error_msg = ?,
+            updated_at = ?
+      WHERE job_id = ?
+        AND status = 'running'
+        AND lease_fencing_token = ?
+      RETURNING *`,
+    [
+      incTimeout,
+      incTimeout,
+      params.errorCode.slice(0, 64),
+      params.errorMessage.slice(0, 280),
+      nowMs,
+      params.jobId,
+      params.fencingToken
+    ]
+  );
+
+  return { updated: Boolean(updatedJob), job: updatedJob };
+}
+
+export async function listRecoverableCoverJobs(
+  walletAddress: string,
+  chainId: number,
+  nowMs = Date.now()
+): Promise<CoverJobRow[]> {
+  return sqlAll<CoverJobRow>(
+    `SELECT * FROM mixtape_cover_jobs
+      WHERE wallet_address = ?
+        AND chain_id = ?
+        AND (
+          (status IN ('paid', 'failed_retryable')
+            AND retry_count < max_retries
+            AND uncertain_timeout_count < max_uncertain_timeouts)
+          OR (status = 'running'
+            AND COALESCE(lease_expires_at, 0) <= ?
+            AND retry_count < max_retries
+            AND uncertain_timeout_count < max_uncertain_timeouts)
+          OR (status = 'succeeded' AND commit_status <> 'committed')
+        )
+      ORDER BY updated_at DESC
+      LIMIT 10`,
+    [walletAddress.toLowerCase(), chainId, nowMs]
+  );
+}
+
+export async function getCoverDraftForWallet(
+  jobId: string,
+  walletAddress: string
+): Promise<CoverDraftRow | null> {
+  const row = await sqlGet<CoverDraftRow>(
+    `SELECT j.job_id, j.wallet_address, j.status,
+            d.fencing_token, d.mime_type, d.sha256, d.image_base64, d.expires_at
+       FROM mixtape_cover_jobs j
+       JOIN mixtape_cover_drafts d ON d.job_id = j.job_id
+      WHERE j.job_id = ?
+        AND j.wallet_address = ?
+        AND j.status = 'succeeded'`,
+    [jobId, walletAddress.toLowerCase()]
+  );
+  return row ?? null;
+}
+
+export type ClaimCommitLockResult =
+  | { state: "locked"; job: CoverJobRow }
+  | { state: "already_committed"; job: CoverJobRow }
+  | { state: "in_progress"; job: CoverJobRow }
+  | { state: "not_ready"; job?: CoverJobRow };
+
+export async function claimCoverCommitLock(params: {
+  jobId: string;
+  walletAddress: string;
+  commitLeaseOwner: string;
+  commitLeaseTtlMs: number;
+  nowMs?: number;
+}): Promise<ClaimCommitLockResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const wallet = params.walletAddress.toLowerCase();
+
+  const locked = await sqlGet<CoverJobRow>(
+    `UPDATE mixtape_cover_jobs
+        SET commit_status = 'committing',
+            commit_lease_owner = ?,
+            commit_lease_expires_at = ?,
+            updated_at = ?
+      WHERE job_id = ?
+        AND wallet_address = ?
+        AND status = 'succeeded'
+        AND (
+          commit_status = 'none'
+          OR (commit_status = 'committing' AND COALESCE(commit_lease_expires_at, 0) <= ?)
+        )
+      RETURNING *`,
+    [
+      params.commitLeaseOwner,
+      nowMs + params.commitLeaseTtlMs,
+      nowMs,
+      params.jobId,
+      wallet,
+      nowMs
+    ]
+  );
+
+  if (locked) {
+    return { state: "locked", job: locked };
+  }
+
+  const existing = await getCoverJobForWallet(params.jobId, wallet);
+  if (!existing || existing.status !== "succeeded") {
+    return { state: "not_ready", job: existing ?? undefined };
+  }
+  if (existing.commit_status === "committed" && existing.grove_uri) {
+    return { state: "already_committed", job: existing };
+  }
+  return { state: "in_progress", job: existing };
+}
+
+export async function completeCoverCommit(params: {
+  jobId: string;
+  commitLeaseOwner: string;
+  groveUri: string;
+  groveStorageKey: string;
+  groveUrl: string;
+  nowMs?: number;
+}): Promise<boolean> {
+  const nowMs = params.nowMs ?? Date.now();
+  const result = await sqlRun(
+    `UPDATE mixtape_cover_jobs
+        SET commit_status = 'committed',
+            commit_lease_owner = NULL,
+            commit_lease_expires_at = NULL,
+            grove_uri = ?,
+            grove_storage_key = ?,
+            grove_url = ?,
+            updated_at = ?
+      WHERE job_id = ?
+        AND commit_status = 'committing'
+        AND commit_lease_owner = ?`,
+    [
+      params.groveUri,
+      params.groveStorageKey,
+      params.groveUrl,
+      nowMs,
+      params.jobId,
+      params.commitLeaseOwner
+    ]
+  );
+  return result.changes === 1;
+}
+
+export async function releaseCoverCommitLock(params: {
+  jobId: string;
+  commitLeaseOwner: string;
+  nowMs?: number;
+}): Promise<void> {
+  const nowMs = params.nowMs ?? Date.now();
+  await sqlRun(
+    `UPDATE mixtape_cover_jobs
+        SET commit_status = 'none',
+            commit_lease_owner = NULL,
+            commit_lease_expires_at = NULL,
+            updated_at = ?
+      WHERE job_id = ?
+        AND commit_status = 'committing'
+        AND commit_lease_owner = ?`,
+    [nowMs, params.jobId, params.commitLeaseOwner]
+  );
+}
