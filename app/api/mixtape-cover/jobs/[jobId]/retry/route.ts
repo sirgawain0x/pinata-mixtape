@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../../../lib/mixtape-cover/auth";
-import { assertChainAllowed } from "../../../../../../lib/mixtape-cover/config";
+import {
+  assertChainAllowed,
+  assertCoverFeatureEnabled
+} from "../../../../../../lib/mixtape-cover/config";
 import { getCoverJobForWallet } from "../../../../../../lib/mixtape-cover/db";
 import { executeCoverJobGeneration } from "../../../../../../lib/mixtape-cover/runner";
 import { rateLimitHit } from "../../../../../../lib/rate-limit";
@@ -19,6 +22,7 @@ const retrySchema = z.object({
 
 export async function POST(request: Request, context: Context) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     if (!rateLimitHit(`cover-retry:${auth.creator.id}`, 12, 60_000)) {
       return Response.json(

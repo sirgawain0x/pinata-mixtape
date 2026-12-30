@@ -80,6 +80,20 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+export function isCoverFeatureEnabled(): boolean {
+  return process.env.MIXTAPE_COVER_ENABLED?.trim().toLowerCase() === "true";
+}
+
+export function assertCoverFeatureEnabled(): void {
+  if (!isCoverFeatureEnabled()) {
+    throw new CoverConfigError(
+      "Mixtape cover generation is disabled.",
+      503,
+      "COVER_FEATURE_DISABLED"
+    );
+  }
+}
+
 export function isCoverMainnetEnabled(): boolean {
   return process.env.MIXTAPE_COVER_MAINNET_ENABLED?.trim().toLowerCase() === "true";
 }
@@ -118,6 +132,7 @@ function rpcUrlsForChain(targetChainId: number): string[] {
 }
 
 export function assertChainAllowed(targetChainId: number): ResolvedCoverChainConfig {
+  assertCoverFeatureEnabled();
   const mainnetEnabled = isCoverMainnetEnabled();
   const minConfirmations = parsePositiveInt(process.env.MIXTAPE_COVER_MIN_CONFIRMATIONS, 1);
   const geminiTimeoutMs = parsePositiveInt(process.env.GEMINI_COVER_TIMEOUT_MS, 60_000);
@@ -291,6 +306,23 @@ export function getPublicCoverConfig(): CoverConfigResponse {
   const mainnetEnabled = isCoverMainnetEnabled();
   const tokenDecimals = parsePositiveInt(process.env.MIXTAPE_COVER_CRTVAI_DECIMALS, 18);
   const minConfirmations = parsePositiveInt(process.env.MIXTAPE_COVER_MIN_CONFIRMATIONS, 1);
+
+  if (!isCoverFeatureEnabled()) {
+    return {
+      enabled: false,
+      reason: "Mixtape cover generation is currently disabled.",
+      chainId: targetChainId,
+      chainName: targetChainId === BASE_MAINNET_CHAIN_ID ? "Base" : "Base Sepolia",
+      mainnetEnabled: false,
+      tokenAddress: null,
+      tokenSymbol: "CRTVAI",
+      tokenDecimals,
+      treasuryAddress: null,
+      generatePriceWei: null,
+      quoteTtlSeconds: QUOTE_TTL_SEC,
+      minConfirmations
+    };
+  }
 
   try {
     const resolved = assertChainAllowed(targetChainId);

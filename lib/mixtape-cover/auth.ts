@@ -54,7 +54,7 @@ export async function resolveCoverCreator(request: Request): Promise<CoverAuthCo
     const target = getAddress(requestedWallet);
     if (!linked.has(target.toLowerCase())) {
       const primarySigner = [...linked][0]!;
-      await assertWalletOwnedBySigner(target, getAddress(primarySigner));
+      await assertWalletOwnedBySigner(target, getAddress(primarySigner), request);
     }
     const creator = await upsertCreatorByWallet(target);
     return { creator, walletAddress: target };

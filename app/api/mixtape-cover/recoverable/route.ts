@@ -1,6 +1,11 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
-import { resolveActiveCoverChainId } from "../../../../lib/mixtape-cover/config";
 import {
+  assertCoverFeatureEnabled,
+  resolveActiveCoverChainId,
+  SUBMITTED_CONFIRMATION_GRACE_SEC
+} from "../../../../lib/mixtape-cover/config";
+import {
+  listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   toCoverJobSummary
 } from "../../../../lib/mixtape-cover/db";
@@ -10,12 +15,26 @@ export const runtime = "nodejs";
 
 export async function GET(request: Request) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     const chainId = resolveActiveCoverChainId();
     const nowMs = Date.now();
-    const rows = await listRecoverableCoverJobs(auth.walletAddress, chainId, nowMs);
+    const nowSec = Math.floor(nowMs / 1000);
+    const [rows, pendingQuotes] = await Promise.all([
+      listRecoverableCoverJobs(auth.walletAddress, chainId, nowMs),
+      listPendingSubmittedQuotes(
+        auth.walletAddress,
+        chainId,
+        nowSec,
+        SUBMITTED_CONFIRMATION_GRACE_SEC
+      )
+    ]);
     return Response.json(
-      { jobs: rows.map((row) => toCoverJobSummary(row, nowMs)) },
+      {
+        walletAddress: auth.walletAddress,
+        jobs: rows.map((row) => toCoverJobSummary(row, nowMs)),
+        pendingQuotes
+      },
       { headers: { "Cache-Control": "no-store" } }
     );
   } catch (error) {

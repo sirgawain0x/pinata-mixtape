@@ -1,7 +1,10 @@
 import type { Hex } from "viem";
 import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
-import { assertChainAllowed } from "../../../../lib/mixtape-cover/config";
+import {
+  assertChainAllowed,
+  assertCoverFeatureEnabled
+} from "../../../../lib/mixtape-cover/config";
 import { verifyOnChainCoverPayment } from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
   claimPaidCoverJob,
@@ -22,6 +25,7 @@ const generateSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     if (!rateLimitHit(`cover-generate:${auth.creator.id}`, 15, 60_000)) {
       return Response.json(

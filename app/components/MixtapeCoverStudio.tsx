@@ -3,14 +3,26 @@
 import { usePrivy, useWallets } from "@privy-io/react-auth";
 import { useCallback, useEffect, useState } from "react";
 import { encodeFunctionData, erc20Abi, formatUnits, type Address, type Hex } from "viem";
+import { alchemyPolicyId, chainId as appChainId } from "../../lib/chain";
+import {
+  classifyGenerateResponse,
+  clearPendingCoverPayment,
+  mergeRecoverablePendingPayment,
+  readPendingCoverPayment,
+  selectMatchingWalletForQuote,
+  writePendingCoverPayment,
+  type PendingCoverPayment
+} from "../../lib/mixtape-cover/client-flow";
+import { resolveMixCoverDisplayUrl } from "../../lib/mixtape-cover/cover-url";
 import type {
   CoverApiErrorPayload,
   CoverCommitResponse,
   CoverConfigResponse,
   CoverJobSummary,
-  CoverQuoteResponse
+  CoverQuoteResponse,
+  PendingSubmittedQuote
 } from "../../lib/mixtape-cover/types";
-import { resolveMixCoverDisplayUrl } from "../../lib/mixtape-cover/cover-url";
+import { createAlchemySmartWalletClient } from "../../lib/smart-wallet";
 import MixtapeCoverMockup from "./MixtapeCoverMockup";
 
 const API_BASE = "/app/api/mixtape-cover";
@@ -51,6 +63,15 @@ function resolveDisplayCover(uri?: string | null): string | null {
   return resolveMixCoverDisplayUrl(trimmed);
 }
 
+function browserStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 async function readJson<T>(response: Response): Promise<T> {
   return (await response.json().catch(() => ({}))) as T;
 }
@@ -65,12 +86,14 @@ export default function MixtapeCoverStudio({
 
   const [config, setConfig] = useState<CoverConfigResponse | null>(null);
   const [configError, setConfigError] = useState("");
+  const [signedInWallet, setSignedInWallet] = useState<string>("");
   const [prompt, setPrompt] = useState("");
   const [step, setStep] = useState<StudioStep>("idle");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [activeJob, setActiveJob] = useState<CoverJobSummary | null>(null);
   const [recoverableJobs, setRecoverableJobs] = useState<CoverJobSummary[]>([]);
+  const [pendingPayment, setPendingPayment] = useState<PendingCoverPayment | null>(null);
   const [appliedGroveUri, setAppliedGroveUri] = useState<string>(currentCoverUrl ?? "");
 
   const busy = step !== "idle";
@@ -92,9 +115,35 @@ export default function MixtapeCoverStudio({
         cache: "no-store"
       });
       if (!response.ok) return;
-      const data = await readJson<{ jobs?: CoverJobSummary[] }>(response);
+      const data = await readJson<{
+        walletAddress?: string;
+        jobs?: CoverJobSummary[];
+        pendingQuotes?: PendingSubmittedQuote[];
+      }>(response);
       const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      const pendingQuotes = Array.isArray(data.pendingQuotes) ? data.pendingQuotes : [];
+      const walletForRecovery = data.walletAddress || signedInWallet;
+      if (data.walletAddress) {
+        setSignedInWallet(data.walletAddress);
+      }
       setRecoverableJobs(jobs);
+
+      const storage = browserStorage();
+      const localPending = walletForRecovery
+        ? readPendingCoverPayment(storage, walletForRecovery)
+        : null;
+      const reconciledPending = mergeRecoverablePendingPayment({
+        localPending,
+        serverPendingQuotes: pendingQuotes,
+        existingJobs: jobs
+      });
+      setPendingPayment(reconciledPending);
+      if (walletForRecovery && localPending && !reconciledPending) {
+        clearPendingCoverPayment(storage, walletForRecovery);
+      }
+      if (reconciledPending?.prompt) {
+        setPrompt((current) => current || reconciledPending.prompt);
+      }
 
       const readyUncommitted = jobs.find(
         (job) => job.status === "succeeded" && job.commitStatus !== "committed" && job.previewUrl
@@ -106,9 +155,13 @@ export default function MixtapeCoverStudio({
         }
       }
     } catch {
-      // Non-fatal; user can still generate normally.
+      // Fall back to locally cached pending payment if recoverable endpoint is temporarily unreachable.
+      if (signedInWallet) {
+        const localPending = readPendingCoverPayment(browserStorage(), signedInWallet);
+        if (localPending) setPendingPayment(localPending);
+      }
     }
-  }, [authHeaders, authenticated]);
+  }, [authHeaders, authenticated, signedInWallet]);
 
   useEffect(() => {
     let cancelled = false;
@@ -131,42 +184,195 @@ export default function MixtapeCoverStudio({
 
   const sendErc20Transfer = useCallback(
     async (quote: CoverQuoteResponse): Promise<Hex> => {
-      const wallet =
-        wallets.find((w) => w.address.toLowerCase() === quote.walletAddress.toLowerCase()) ??
-        wallets.find((w) => w.walletClientType === "privy" || w.walletClientType === "privy-v2") ??
-        wallets.find((w) => w.type === "ethereum");
-      if (!wallet) {
-        throw new Error("Connect your Privy wallet to pay in CRTVAI.");
-      }
-
-      if (typeof wallet.switchChain === "function") {
-        await wallet.switchChain(quote.chainId);
-      }
-
-      const provider = await wallet.getEthereumProvider();
       const data = encodeFunctionData({
         abi: erc20Abi,
         functionName: "transfer",
         args: [quote.treasuryAddress as Address, BigInt(quote.amountWei)]
       });
 
-      const txHash = (await provider.request({
-        method: "eth_sendTransaction",
-        params: [
-          {
-            from: wallet.address,
-            to: quote.tokenAddress,
-            data
-          }
-        ]
-      })) as Hex;
+      const directWallet = selectMatchingWalletForQuote(wallets, quote.walletAddress);
+      if (directWallet) {
+        if (typeof directWallet.switchChain === "function") {
+          await directWallet.switchChain(quote.chainId);
+        }
+        const provider = await directWallet.getEthereumProvider();
+        const accounts = (await provider
+          .request({ method: "eth_accounts" })
+          .catch(() => [])) as string[];
+        if (
+          Array.isArray(accounts) &&
+          accounts.length > 0 &&
+          accounts[0]!.toLowerCase() !== quote.walletAddress.toLowerCase()
+        ) {
+          throw new Error(
+            `Wallet switched to ${accounts[0]}. Switch back to ${quote.walletAddress} before paying CRTVAI.`
+          );
+        }
 
-      if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
-        throw new Error("Wallet did not return a valid transaction hash.");
+        const txHash = (await provider.request({
+          method: "eth_sendTransaction",
+          params: [
+            {
+              from: quote.walletAddress,
+              to: quote.tokenAddress,
+              data
+            }
+          ]
+        })) as Hex;
+
+        if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+          throw new Error("Wallet did not return a valid transaction hash.");
+        }
+        return txHash;
       }
-      return txHash;
+
+      // Check whether the user's Privy signer controls an Alchemy Smart Account matching the quote.
+      const signer =
+        wallets.find((w) => w.walletClientType === "privy" || w.walletClientType === "privy-v2") ??
+        wallets.find((w) => w.type === "ethereum");
+      if (signer && appChainId === quote.chainId) {
+        const smartClient = await createAlchemySmartWalletClient(signer, {
+          accessToken: await getAccessToken().catch(() => null)
+        });
+        const smartAccount = await smartClient.requestAccount({
+          creationHint: { accountType: "sma-b" }
+        });
+        if (smartAccount.address.toLowerCase() !== quote.walletAddress.toLowerCase()) {
+          throw new Error(
+            `Quoted wallet ${quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
+          );
+        }
+        const callResult = await smartClient.sendCalls({
+          account: smartAccount.address,
+          calls: [{ to: quote.tokenAddress, data }],
+          ...(alchemyPolicyId ? { capabilities: { paymaster: { policyId: alchemyPolicyId } } } : {})
+        });
+        const status = await smartClient.waitForCallsStatus({ id: callResult.id });
+        if (status.status === "failure") {
+          throw new Error("Smart wallet transfer failed on-chain.");
+        }
+        const txHash = status.receipts?.[0]?.transactionHash as Hex | undefined;
+        if (status.status !== "success" || !txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+          throw new Error("Smart wallet transaction confirmation is still pending.");
+        }
+        return txHash;
+      }
+
+      // Never fall back to a different connected wallet that would fail server verification.
+      throw new Error(
+        `Quoted wallet ${quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
+      );
     },
-    [wallets]
+    [getAccessToken, wallets]
+  );
+
+  const submitGenerateForPayment = useCallback(
+    async (payment: PendingCoverPayment, promptOverride?: string, titleOverride?: string) => {
+      const effectivePrompt = (promptOverride ?? payment.prompt).trim();
+      if (effectivePrompt.length < 3) {
+        setErrorMessage("Enter a cover prompt (at least 3 characters) to finish your paid cover.");
+        return;
+      }
+      const effectiveTitle = (titleOverride ?? payment.title).trim();
+      const updatedPayment: PendingCoverPayment = {
+        ...payment,
+        prompt: effectivePrompt,
+        title: effectiveTitle
+      };
+      setPendingPayment(updatedPayment);
+      writePendingCoverPayment(browserStorage(), updatedPayment);
+
+      const headers = await authHeaders();
+      // Best-effort sync to server so another tab/refresh also sees this submitted txHash.
+      try {
+        await fetch(`${API_BASE}/quote`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({
+            quoteId: updatedPayment.quoteId,
+            txHash: updatedPayment.txHash,
+            prompt: effectivePrompt,
+            title: effectiveTitle
+          })
+        });
+      } catch {
+        // localStorage remains the fallback until the server is reachable.
+      }
+
+      setStep("confirming_tx");
+      setStatusMessage(
+        `Waiting for confirmation on ${config?.chainName || "Base Sepolia"}…`
+      );
+
+      let generateRes: Response | null = null;
+      let generateData: (Partial<CoverApiErrorPayload> & { job?: CoverJobSummary }) | null = null;
+
+      for (let attempt = 0; attempt < 15; attempt++) {
+        generateRes = await fetch(`${API_BASE}/generate`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            quoteId: updatedPayment.quoteId,
+            txHash: updatedPayment.txHash,
+            prompt: effectivePrompt,
+            title: effectiveTitle
+          })
+        });
+        generateData = await readJson<Partial<CoverApiErrorPayload> & { job?: CoverJobSummary }>(
+          generateRes
+        );
+        if (generateRes.status === 202) {
+          setStatusMessage(
+            generateData.error ||
+              `Waiting for confirmations on ${config?.chainName || "Base Sepolia"}…`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          continue;
+        }
+        break;
+      }
+
+      if (!generateRes || !generateData) {
+        setStatusMessage("");
+        setErrorMessage(
+          "Could not reach cover generation endpoint. Do not pay again — click Check pending payment shortly."
+        );
+        return;
+      }
+
+      const outcome = classifyGenerateResponse(generateRes.status, generateData);
+      if (outcome.clearPending) {
+        clearPendingCoverPayment(browserStorage(), updatedPayment.walletAddress);
+        setPendingPayment(null);
+      }
+
+      if (outcome.kind === "succeeded") {
+        setActiveJob(outcome.job);
+        setErrorMessage("");
+        setStatusMessage("Cover ready! Preview it above and click Use This Cover.");
+        await loadRecoverable();
+        return;
+      }
+
+      if (outcome.kind === "pending_confirmation") {
+        if (outcome.job) setActiveJob(outcome.job);
+        setStatusMessage(outcome.message);
+        setErrorMessage("");
+        return;
+      }
+
+      if (outcome.kind === "retryable_failure") {
+        setActiveJob(outcome.job);
+        setStatusMessage("");
+        setErrorMessage(outcome.message);
+        await loadRecoverable();
+        return;
+      }
+
+      setStatusMessage("");
+      setErrorMessage(outcome.message);
+    },
+    [authHeaders, config?.chainName, loadRecoverable]
   );
 
   const handleGenerate = useCallback(async () => {
@@ -175,6 +381,24 @@ export default function MixtapeCoverStudio({
       login();
       return;
     }
+    if (pendingPayment) {
+      setErrorMessage("");
+      setStep("confirming_tx");
+      try {
+        await submitGenerateForPayment(pendingPayment, prompt, title);
+      } catch (error) {
+        setStatusMessage("");
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "Could not verify pending payment. Do not pay again — retry shortly."
+        );
+      } finally {
+        setStep("idle");
+      }
+      return;
+    }
+
     const trimmedPrompt = prompt.trim();
     if (trimmedPrompt.length < 3) {
       setErrorMessage("Describe the cover you want to generate (at least 3 characters).");
@@ -201,6 +425,8 @@ export default function MixtapeCoverStudio({
         throw new Error(quoteData.error || "Could not request a CRTVAI payment quote.");
       }
 
+      setSignedInWallet(quoteData.walletAddress);
+
       if (BigInt(quoteData.balanceWei) < BigInt(quoteData.amountWei)) {
         const needed = formatToken(quoteData.amountWei, config.tokenDecimals);
         const have = formatToken(quoteData.balanceWei, config.tokenDecimals);
@@ -215,68 +441,56 @@ export default function MixtapeCoverStudio({
       );
       const txHash = await sendErc20Transfer(quoteData);
 
-      // Register txHash immediately before expiry so late confirmations remain recoverable.
-      void fetch(`${API_BASE}/quote`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({ quoteId: quoteData.quoteId, txHash })
-      }).catch(() => {});
+      const newPending: PendingCoverPayment = {
+        quoteId: quoteData.quoteId,
+        txHash,
+        chainId: quoteData.chainId,
+        walletAddress: quoteData.walletAddress,
+        amountWei: quoteData.amountWei,
+        prompt: trimmedPrompt,
+        title: title.trim(),
+        createdAtMs: Date.now()
+      };
+      setPendingPayment(newPending);
+      writePendingCoverPayment(browserStorage(), newPending);
 
-      setStep("confirming_tx");
-      setStatusMessage(`Waiting for confirmation on ${config.chainName}…`);
-
-      let generateRes: Response | null = null;
-      let generateData: (CoverApiErrorPayload & { job?: CoverJobSummary }) | null = null;
-
-      for (let attempt = 0; attempt < 15; attempt++) {
-        generateRes = await fetch(`${API_BASE}/generate`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            quoteId: quoteData.quoteId,
-            txHash,
-            prompt: trimmedPrompt,
-            title: title.trim()
-          })
-        });
-        generateData = await readJson<CoverApiErrorPayload & { job?: CoverJobSummary }>(generateRes);
-        if (generateRes.status === 202) {
-          setStatusMessage(generateData.error || `Waiting for confirmations on ${config.chainName}…`);
-          await new Promise((resolve) => setTimeout(resolve, 2500));
-          continue;
-        }
-        break;
-      }
-
-      if (!generateRes || !generateData) {
-        throw new Error("Could not reach cover generation endpoint.");
-      }
-
-      if (generateData.job) {
-        setActiveJob(generateData.job);
-      }
-
-      if (!generateRes.ok) {
-        if (generateData.retryable) {
-          setErrorMessage(
-            generateData.error ||
-              "Generation failed after payment. Retry free without paying CRTVAI again."
-          );
-          await loadRecoverable();
-          return;
-        }
-        throw new Error(generateData.error || "Cover generation failed.");
-      }
-
-      setStatusMessage("Cover ready! Preview it above and click Use This Cover.");
-      await loadRecoverable();
+      await submitGenerateForPayment(newPending, trimmedPrompt, title.trim());
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not generate cover.");
       setStatusMessage("");
     } finally {
       setStep("idle");
     }
-  }, [authHeaders, authenticated, busy, config, loadRecoverable, login, prompt, sendErc20Transfer, title]);
+  }, [
+    authHeaders,
+    authenticated,
+    busy,
+    config,
+    login,
+    pendingPayment,
+    prompt,
+    sendErc20Transfer,
+    submitGenerateForPayment,
+    title
+  ]);
+
+  const handleCheckPending = useCallback(async () => {
+    if (busy || !pendingPayment) return;
+    setErrorMessage("");
+    setStep("confirming_tx");
+    try {
+      await submitGenerateForPayment(pendingPayment, prompt, title);
+    } catch (error) {
+      setStatusMessage("");
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not check pending payment right now. Do not pay again."
+      );
+    } finally {
+      setStep("idle");
+    }
+  }, [busy, pendingPayment, prompt, submitGenerateForPayment, title]);
 
   const handleRetryFree = useCallback(
     async (job: CoverJobSummary) => {
@@ -296,11 +510,13 @@ export default function MixtapeCoverStudio({
             ...(title.trim() ? { title: title.trim() } : {})
           })
         });
-        const data = await readJson<CoverApiErrorPayload & { job?: CoverJobSummary }>(response);
+        const data = await readJson<Partial<CoverApiErrorPayload> & { job?: CoverJobSummary }>(
+          response
+        );
         if (data.job) {
           setActiveJob(data.job);
         }
-        if (!response.ok) {
+        if (!response.ok || data.job?.status !== "succeeded") {
           throw new Error(data.error || "Retry failed. Please keep your receipt for support.");
         }
         setStatusMessage("Cover ready! Click Use This Cover to save it to Lens Grove.");
@@ -413,7 +629,26 @@ export default function MixtapeCoverStudio({
           </p>
         ) : null}
 
-        {retryableJob ? (
+        {pendingPayment ? (
+          <div className="mt-cover-recovery" role="status">
+            <p>
+              <strong>Pending {config?.tokenSymbol || "CRTVAI"} payment found.</strong>{" "}
+              Do not pay again. Finish confirming tx{" "}
+              <code>{pendingPayment.txHash.slice(0, 10)}…{pendingPayment.txHash.slice(-6)}</code>{" "}
+              at no extra cost.
+            </p>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={busy}
+              onClick={() => void handleCheckPending()}
+            >
+              Check pending payment (0 {config?.tokenSymbol || "CRTVAI"})
+            </button>
+          </div>
+        ) : null}
+
+        {!pendingPayment && retryableJob ? (
           <div className="mt-cover-recovery" role="status">
             <p>
               <strong>Paid cover ready to retry.</strong>{" "}
@@ -461,6 +696,15 @@ export default function MixtapeCoverStudio({
           {!authenticated ? (
             <button type="button" className="mt-primary" onClick={login}>
               Sign in to generate cover
+            </button>
+          ) : pendingPayment ? (
+            <button
+              type="button"
+              className="mt-primary"
+              disabled={busy}
+              onClick={() => void handleCheckPending()}
+            >
+              {busy ? loadingLabel : `Check pending payment (0 ${config?.tokenSymbol || "CRTVAI"})`}
             </button>
           ) : (
             <button

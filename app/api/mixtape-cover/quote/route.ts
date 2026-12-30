@@ -2,6 +2,8 @@ import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
   assertChainAllowed,
+  assertCoverFeatureEnabled,
+  CONFIRMATION_GRACE_SEC,
   resolveActiveCoverChainId
 } from "../../../../lib/mixtape-cover/config";
 import { fetchCoverQuoteChainState } from "../../../../lib/mixtape-cover/crtvai-verifier";
@@ -17,11 +19,14 @@ export const runtime = "nodejs";
 
 const submitTxSchema = z.object({
   quoteId: z.string().uuid(),
-  txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/)
+  txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/),
+  prompt: z.string().trim().max(1000).optional(),
+  title: z.string().trim().max(120).optional()
 });
 
 export async function POST(request: Request) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     if (!rateLimitHit(`cover-quote:${auth.creator.id}`, 20, 60_000)) {
       return Response.json(
@@ -83,6 +88,7 @@ export async function POST(request: Request) {
 
 export async function PATCH(request: Request) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     if (!rateLimitHit(`cover-quote-tx:${auth.creator.id}`, 30, 60_000)) {
       return Response.json(
@@ -104,7 +110,10 @@ export async function PATCH(request: Request) {
       quoteId: parsed.data.quoteId,
       walletAddress: auth.walletAddress,
       txHash: parsed.data.txHash,
-      nowSec
+      nowSec,
+      prompt: parsed.data.prompt,
+      title: parsed.data.title,
+      graceSec: CONFIRMATION_GRACE_SEC
     });
 
     if (!quote) {

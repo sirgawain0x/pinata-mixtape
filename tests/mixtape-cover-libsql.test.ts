@@ -10,7 +10,9 @@ import {
   claimPaidCoverJob,
   createCoverQuote,
   getCoverDraftForWallet,
-  listRecoverableCoverJobs
+  listPendingSubmittedQuotes,
+  listRecoverableCoverJobs,
+  recordQuoteSubmittedTx
 } from "../lib/mixtape-cover/db";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
 import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
@@ -112,12 +114,33 @@ test("libSQL full recovery flow: paid failure -> refresh -> free retry -> draft 
     tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
     startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
   });
+  await recordQuoteSubmittedTx({
+    quoteId: q.quote_id,
+    walletAddress: WALLET_A,
+    txHash: TX_3,
+    nowSec: 1120,
+    prompt: "Neon cassette libSQL test",
+    title: "Turso Tape"
+  });
+  const pendingBeforeClaim = await listPendingSubmittedQuotes(
+    WALLET_A,
+    BASE_SEPOLIA_CHAIN_ID,
+    1200,
+    3600
+  );
+  assert.equal(pendingBeforeClaim.length, 1);
+  assert.equal(pendingBeforeClaim[0]!.prompt, "Neon cassette libSQL test");
+
   const claim = await claimPaidCoverJob({
     quote: q, txHash: TX_3, logIndex: 0, blockNumber: 108, blockTimeSec: 1150,
     prompt: "Neon cassette libSQL test", title: "Turso Tape",
     maxRetries: 3, maxUncertainTimeouts: 1
   });
   assert.equal(claim.outcome, "claimed");
+  assert.equal(
+    (await listPendingSubmittedQuotes(WALLET_A, BASE_SEPOLIA_CHAIN_ID, 1200, 3600)).length,
+    0
+  );
   if (claim.outcome !== "claimed") return;
   const jobId = claim.job.job_id;
   const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };

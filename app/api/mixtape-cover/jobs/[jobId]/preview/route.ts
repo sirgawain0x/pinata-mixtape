@@ -1,4 +1,5 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../../../lib/mixtape-cover/auth";
+import { assertCoverFeatureEnabled } from "../../../../../../lib/mixtape-cover/config";
 import { getCoverDraftForWallet } from "../../../../../../lib/mixtape-cover/db";
 
 export const dynamic = "force-dynamic";
@@ -10,6 +11,7 @@ type Context = {
 
 export async function GET(request: Request, context: Context) {
   try {
+    assertCoverFeatureEnabled();
     const auth = await resolveCoverCreator(request);
     const { jobId } = await context.params;
     const draft = await getCoverDraftForWallet(jobId, auth.walletAddress);

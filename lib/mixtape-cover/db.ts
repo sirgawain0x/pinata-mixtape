@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { Hex } from "viem";
 import { dbReady, getLibsqlClient, getSqliteDatabase, useLibsql } from "../db";
 import { sqlAll, sqlGet, sqlRun, txGet, txRun, withWriteTransaction } from "../sql-bridge";
-import type { CoverCommitStatus, CoverJobStatus, CoverJobSummary } from "./types";
+import type {
+  CoverCommitStatus,
+  CoverJobStatus,
+  CoverJobSummary,
+  PendingSubmittedQuote
+} from "./types";
 
 function isConstraintError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
@@ -43,6 +48,8 @@ export type CoverQuoteRow = {
   expires_at_sec: number;
   submitted_tx_hash: string | null;
   submitted_at_sec: number | null;
+  submitted_prompt: string | null;
+  submitted_title: string | null;
   created_at: number;
 };
 
@@ -184,34 +191,82 @@ export async function getCoverQuoteForWallet(
 }
 
 /**
- * Records a user-broadcast txHash before quote expiry so late confirmations stay recoverable.
+ * Records a user-broadcast txHash (and optional prompt/title) so refreshes and
+ * late confirmations stay recoverable without losing the paid transfer.
+ * `submitted_at_sec` always records the real receipt time so the verifier's
+ * `submitted_at_sec <= expires_at_sec` check stays strictly honest.
  */
 export async function recordQuoteSubmittedTx(params: {
   quoteId: string;
   walletAddress: string;
   txHash: string;
   nowSec: number;
+  prompt?: string;
+  title?: string;
+  graceSec?: number;
 }): Promise<{ recorded: boolean; quote: CoverQuoteRow | null }> {
   const normalizedHash = params.txHash.toLowerCase();
+  const graceSec = params.graceSec ?? 900;
+  const trimmedPrompt = params.prompt?.trim() ?? "";
+  const trimmedTitle = params.title?.trim() ?? "";
   const result = await sqlRun(
     `UPDATE mixtape_cover_quotes
         SET submitted_tx_hash = ?,
-            submitted_at_sec = ?
+            submitted_at_sec = COALESCE(submitted_at_sec, ?),
+            submitted_prompt = COALESCE(NULLIF(?, ''), submitted_prompt),
+            submitted_title = COALESCE(NULLIF(?, ''), submitted_title)
       WHERE quote_id = ?
         AND wallet_address = ?
-        AND ? <= expires_at_sec
+        AND ? <= (expires_at_sec + ?)
         AND (submitted_tx_hash IS NULL OR submitted_tx_hash = ?)`,
     [
       normalizedHash,
       params.nowSec,
+      trimmedPrompt,
+      trimmedTitle,
       params.quoteId,
       params.walletAddress.toLowerCase(),
       params.nowSec,
+      graceSec,
       normalizedHash
     ]
   );
   const quote = await getCoverQuoteForWallet(params.quoteId, params.walletAddress);
   return { recorded: result.changes === 1, quote };
+}
+
+export async function listPendingSubmittedQuotes(
+  walletAddress: string,
+  chainId: number,
+  nowSec = Math.floor(Date.now() / 1000),
+  graceSec = 3600
+): Promise<PendingSubmittedQuote[]> {
+  const rows = await sqlAll<CoverQuoteRow>(
+    `SELECT q.*
+       FROM mixtape_cover_quotes q
+      WHERE q.wallet_address = ?
+        AND q.chain_id = ?
+        AND q.submitted_tx_hash IS NOT NULL
+        AND (q.expires_at_sec + ?) >= ?
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+        )
+      ORDER BY q.submitted_at_sec DESC, q.created_at DESC
+      LIMIT 5`,
+    [walletAddress.toLowerCase(), chainId, graceSec, nowSec]
+  );
+
+  return rows.map((row) => ({
+    quoteId: row.quote_id,
+    chainId: row.chain_id,
+    walletAddress: row.wallet_address.toLowerCase() as `0x${string}`,
+    amountWei: row.amount_wei,
+    txHash: row.submitted_tx_hash!.toLowerCase() as `0x${string}`,
+    submittedAtSec: row.submitted_at_sec ?? row.created_at_sec,
+    expiresAtSec: row.expires_at_sec,
+    prompt: row.submitted_prompt ?? "",
+    title: row.submitted_title ?? ""
+  }));
 }
 
 export type ClaimPaidJobResult =

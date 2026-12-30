@@ -12,8 +12,17 @@ import {
   BASE_SEPOLIA_CHAIN_ID,
   CoverConfigError,
   assertChainAllowed,
+  getPublicCoverConfig,
   resolveCoverGroveConfig
 } from "../lib/mixtape-cover/config";
+import {
+  classifyGenerateResponse,
+  mergeRecoverablePendingPayment,
+  pendingCoverStorageKey,
+  readPendingCoverPayment,
+  selectMatchingWalletForQuote,
+  writePendingCoverPayment
+} from "../lib/mixtape-cover/client-flow";
 import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
 import { findMatchingCoverTransferLog, type VerifiableCoverQuote } from "../lib/mixtape-cover/crtvai-verifier";
 import {
@@ -22,6 +31,7 @@ import {
   completeCoverJobWithDraft,
   createCoverQuote,
   getCoverDraftForWallet,
+  listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   recordQuoteSubmittedTx
 } from "../lib/mixtape-cover/db";
@@ -123,16 +133,35 @@ async function withIsolatedDb(fn: () => Promise<void>): Promise<void> {
   await fn();
 }
 
-test("Base Sepolia is enabled first, Mainnet is hard-disabled, and Grove credentials stay isolated", () => {
+test("cover generation is default-off, Base Sepolia is enabled when opted in, Mainnet stays hard-disabled, and Grove credentials stay isolated", () => {
   process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_TOKEN = TOKEN;
   process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_TREASURY = TREASURY;
   process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_PRICE_WEI = "1000000000000000000";
+  process.env.GEMINI_API_KEY = "test-key";
+  delete process.env.MIXTAPE_COVER_ENABLED;
   delete process.env.MIXTAPE_COVER_MAINNET_ENABLED;
   delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_API_URL;
   delete process.env.MIXTAPE_COVER_MAINNET_GROVE_API_URL;
   delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_AUTH_TOKEN;
   delete process.env.MIXTAPE_COVER_MAINNET_GROVE_AUTH_TOKEN;
   delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_CHAIN_ID;
+
+  // Default-off kill switch blocks everything before chain checks.
+  assert.equal(getPublicCoverConfig().enabled, false);
+  assert.throws(
+    () => assertChainAllowed(BASE_SEPOLIA_CHAIN_ID),
+    (err: unknown) =>
+      err instanceof CoverConfigError && err.status === 503 && err.code === "COVER_FEATURE_DISABLED"
+  );
+  process.env.MIXTAPE_COVER_ENABLED = "false";
+  assert.equal(getPublicCoverConfig().enabled, false);
+
+  // Opting in enables Base Sepolia only; Base Mainnet remains hard-disabled.
+  process.env.MIXTAPE_COVER_ENABLED = "true";
+  const publicCfg = getPublicCoverConfig();
+  assert.equal(publicCfg.enabled, true);
+  assert.equal(publicCfg.chainId, BASE_SEPOLIA_CHAIN_ID);
+  assert.equal(publicCfg.mainnetEnabled, false);
 
   const sepolia = assertChainAllowed(BASE_SEPOLIA_CHAIN_ID);
   assert.equal(sepolia.chainId, BASE_SEPOLIA_CHAIN_ID);
@@ -544,5 +573,157 @@ test("mix cover URLs allow only lens:// and approved Lens Grove storage origins"
         creatorId: 1
       })
     );
+  });
+});
+
+test("payment-flow regressions: exact wallet matching, HTTP 202 classification, and refresh recovery before /generate", async () => {
+  // 1. Wrong wallet: never falls back to a different connected wallet.
+  assert.equal(
+    selectMatchingWalletForQuote([{ address: WALLET_B }], WALLET_A),
+    null
+  );
+  assert.equal(
+    selectMatchingWalletForQuote([{ address: WALLET_B }, { address: WALLET_A.toLowerCase() }], WALLET_A)?.address,
+    WALLET_A.toLowerCase()
+  );
+
+  // 2. HTTP 202 pending confirmation MUST NOT be classified as succeeded or clear pending state.
+  const pendingOutcome = classifyGenerateResponse(202, {
+    error: "Waiting for confirmations (0/1).",
+    code: "PAYMENT_UNCONFIRMED"
+  });
+  assert.equal(pendingOutcome.kind, "pending_confirmation");
+  assert.equal(pendingOutcome.clearPending, false);
+
+  const succeededOutcome = classifyGenerateResponse(200, {
+    job: {
+      jobId: "j-1", quoteId: "q-1", chainId: BASE_SEPOLIA_CHAIN_ID, action: "generate",
+      amountWei: "1000", txHash: TX_1, status: "succeeded", retryCount: 1, maxRetries: 3,
+      uncertainTimeoutCount: 0, maxUncertainTimeouts: 1, canRetry: false, commitStatus: "none",
+      previewUrl: "/app/api/mixtape-cover/jobs/j-1/preview", groveUri: null, groveUrl: null,
+      groveStorageKey: null, prompt: "Synth", title: "Tape", lastErrorCode: null,
+      lastErrorMsg: null, updatedAt: 1
+    }
+  });
+  assert.equal(succeededOutcome.kind, "succeeded");
+  assert.equal(succeededOutcome.clearPending, true);
+
+  const retryableOutcome = classifyGenerateResponse(502, {
+    error: "Upstream 503",
+    code: "PROVIDER_ERROR",
+    retryable: true,
+    job: {
+      jobId: "j-1", quoteId: "q-1", chainId: BASE_SEPOLIA_CHAIN_ID, action: "generate",
+      amountWei: "1000", txHash: TX_1, status: "failed_retryable", retryCount: 1, maxRetries: 3,
+      uncertainTimeoutCount: 0, maxUncertainTimeouts: 1, canRetry: true, commitStatus: "none",
+      previewUrl: null, groveUri: null, groveUrl: null, groveStorageKey: null,
+      prompt: "Synth", title: "Tape", lastErrorCode: "PROVIDER_ERROR",
+      lastErrorMsg: "Upstream 503", updatedAt: 1
+    }
+  });
+  assert.equal(retryableOutcome.kind, "retryable_failure");
+  assert.equal(retryableOutcome.clearPending, true);
+
+  const terminalOutcome = classifyGenerateResponse(422, {
+    error: "Transfer reverted",
+    code: "PAYMENT_TX_FAILED"
+  });
+  assert.equal(terminalOutcome.kind, "terminal_payment_error");
+  assert.equal(terminalOutcome.clearPending, true);
+
+  const transientOutcome = classifyGenerateResponse(503, {
+    error: "RPC timeout",
+    code: "INTERNAL_ERROR"
+  });
+  assert.equal(transientOutcome.kind, "transient_error");
+  assert.equal(transientOutcome.clearPending, false);
+
+  // 3. Lost payment after refresh before /generate: recovered via server pendingQuotes or localStorage.
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); }
+  };
+
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+
+    const localPending = {
+      quoteId: q.quote_id,
+      txHash: TX_5,
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      walletAddress: WALLET_A,
+      amountWei: "1000",
+      prompt: "Neon boom bap collage",
+      title: "Tape 99",
+      createdAtMs: 1200_000
+    };
+    writePendingCoverPayment(storage, localPending);
+    assert.ok(store.has(pendingCoverStorageKey(WALLET_A)));
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.txHash, TX_5);
+
+    // Case A: PATCH never reached server — localStorage still recovers the payment.
+    const fromLocalOnly = mergeRecoverablePendingPayment({
+      localPending: readPendingCoverPayment(storage, WALLET_A),
+      serverPendingQuotes: [],
+      existingJobs: []
+    });
+    assert.equal(fromLocalOnly?.quoteId, q.quote_id);
+    assert.equal(fromLocalOnly?.txHash, TX_5);
+
+    // Case B: PATCH reached server with prompt/title — recovers even with empty localStorage.
+    await recordQuoteSubmittedTx({
+      quoteId: q.quote_id,
+      walletAddress: WALLET_A,
+      txHash: TX_5,
+      nowSec: 1250,
+      prompt: "Neon boom bap collage",
+      title: "Tape 99"
+    });
+    const pendingQuotes = await listPendingSubmittedQuotes(WALLET_A, BASE_SEPOLIA_CHAIN_ID, 1400, 3600);
+    assert.equal(pendingQuotes.length, 1);
+    assert.equal(pendingQuotes[0]!.prompt, "Neon boom bap collage");
+    assert.equal(pendingQuotes[0]!.title, "Tape 99");
+
+    const fromServerOnly = mergeRecoverablePendingPayment({
+      localPending: null,
+      serverPendingQuotes: pendingQuotes,
+      existingJobs: []
+    });
+    assert.equal(fromServerOnly?.quoteId, q.quote_id);
+    assert.equal(fromServerOnly?.txHash, TX_5);
+
+    // Case C: Once /generate claims the job, pending quote disappears from server & reconciliation clears localStorage.
+    const claim = await claimPaidCoverJob({
+      quote: q, txHash: TX_5, logIndex: 0, blockNumber: 105, blockTimeSec: 1260,
+      prompt: "Neon boom bap collage", title: "Tape 99",
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    assert.equal(
+      (await listPendingSubmittedQuotes(WALLET_A, BASE_SEPOLIA_CHAIN_ID, 1400, 3600)).length,
+      0
+    );
+    const afterClaimed = mergeRecoverablePendingPayment({
+      localPending: readPendingCoverPayment(storage, WALLET_A),
+      serverPendingQuotes: pendingQuotes,
+      existingJobs: [
+        {
+          jobId: claim.job.job_id, quoteId: q.quote_id, chainId: BASE_SEPOLIA_CHAIN_ID,
+          action: "generate", amountWei: "1000", txHash: TX_5, status: "paid",
+          retryCount: 0, maxRetries: 3, uncertainTimeoutCount: 0, maxUncertainTimeouts: 1,
+          canRetry: true, commitStatus: "none", previewUrl: null, groveUri: null,
+          groveUrl: null, groveStorageKey: null, prompt: "Neon boom bap collage",
+          title: "Tape 99", lastErrorCode: null, lastErrorMsg: null, updatedAt: Date.now()
+        }
+      ]
+    });
+    assert.equal(afterClaimed, null);
   });
 });

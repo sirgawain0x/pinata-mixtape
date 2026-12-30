@@ -77,3 +77,15 @@ export type CoverApiErrorPayload = {
   retryable?: boolean;
   job?: CoverJobSummary;
 };
+
+export type PendingSubmittedQuote = {
+  quoteId: string;
+  chainId: number;
+  walletAddress: `0x${string}`;
+  amountWei: string;
+  txHash: `0x${string}`;
+  submittedAtSec: number;
+  expiresAtSec: number;
+  prompt: string;
+  title: string;
+};
