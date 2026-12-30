@@ -16,12 +16,16 @@ import {
   resolveCoverGroveConfig
 } from "../lib/mixtape-cover/config";
 import {
+  CoverPendingPaymentError,
+  CoverStorageUnavailableError,
   classifyGenerateResponse,
   mergeRecoverablePendingPayment,
   pendingCoverStorageKey,
   readPendingCoverPayment,
   selectMatchingWalletForQuote,
-  writePendingCoverPayment
+  submitOrResumeSmartWalletCoverPayment,
+  writeVerifiedPendingCoverPayment,
+  type SmartWalletCallsClient
 } from "../lib/mixtape-cover/client-flow";
 import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
 import { findMatchingCoverTransferLog, type VerifiableCoverQuote } from "../lib/mixtape-cover/crtvai-verifier";
@@ -654,6 +658,7 @@ test("payment-flow regressions: exact wallet matching, HTTP 202 classification, 
     });
 
     const localPending = {
+      stage: "tx_submitted" as const,
       quoteId: q.quote_id,
       txHash: TX_5,
       chainId: BASE_SEPOLIA_CHAIN_ID,
@@ -663,7 +668,7 @@ test("payment-flow regressions: exact wallet matching, HTTP 202 classification, 
       title: "Tape 99",
       createdAtMs: 1200_000
     };
-    writePendingCoverPayment(storage, localPending);
+    writeVerifiedPendingCoverPayment(storage, localPending);
     assert.ok(store.has(pendingCoverStorageKey(WALLET_A)));
     assert.equal(readPendingCoverPayment(storage, WALLET_A)?.txHash, TX_5);
 
@@ -725,5 +730,263 @@ test("payment-flow regressions: exact wallet matching, HTTP 202 classification, 
       ]
     });
     assert.equal(afterClaimed, null);
+  });
+});
+
+test("pre-hash smart-wallet persistence: verifies storage, blocks duplicate submit, and resumes after tab close post-sendCalls", async () => {
+  const CALLS_ID = `0x${"d".repeat(64)}` as Hex;
+  const CALL_DATA = "0xa9059cbb" as Hex;
+  const makeMemoryStorage = () => {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); }
+    };
+  };
+
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    const quotePayload = {
+      quoteId: q.quote_id,
+      walletAddress: WALLET_A,
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      action: "generate" as const,
+      amountWei: "1000",
+      balanceWei: "5000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300
+    };
+
+    // 1. Storage write failure / read-back mismatch aborts BEFORE sendCalls is ever invoked.
+    let sendCallsCount = 0;
+    const baseClient = (overrides: Partial<SmartWalletCallsClient> = {}): SmartWalletCallsClient => ({
+      requestAccount: async () => ({ address: WALLET_A }),
+      sendCalls: async () => {
+        sendCallsCount++;
+        return { id: CALLS_ID };
+      },
+      waitForCallsStatus: async () => ({
+        status: "success",
+        receipts: [{ transactionHash: TX_5 }]
+      }),
+      ...overrides
+    });
+
+    const throwingStorage = {
+      getItem: () => null,
+      setItem: () => { throw new Error("QuotaExceededError"); },
+      removeItem: () => {}
+    };
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: throwingStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Pre-hash test",
+        title: "Tape"
+      }),
+      (err: unknown) => err instanceof CoverStorageUnavailableError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    const silentDropStorage = {
+      getItem: () => null,
+      setItem: () => { /* silently drops write */ },
+      removeItem: () => {}
+    };
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: silentDropStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Pre-hash test",
+        title: "Tape"
+      }),
+      (err: unknown) => err instanceof CoverStorageUnavailableError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    // 2. Definite user rejection clears initiating state; uncertain error preserves it.
+    const rejectStorage = makeMemoryStorage();
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient({
+          sendCalls: async () => {
+            throw Object.assign(new Error("User rejected the request"), { code: 4001 });
+          }
+        }),
+        storage: rejectStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Rejected",
+        title: "Tape"
+      })
+    );
+    assert.equal(readPendingCoverPayment(rejectStorage, WALLET_A), null);
+
+    const uncertainStorage = makeMemoryStorage();
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient({
+          sendCalls: async () => {
+            throw new Error("Network connection dropped");
+          }
+        }),
+        storage: uncertainStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Uncertain",
+        title: "Tape"
+      })
+    );
+    assert.equal(readPendingCoverPayment(uncertainStorage, WALLET_A)?.stage, "initiating");
+
+    // 3. Cross-tab unresolved payment blocks a second submission.
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: uncertainStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: { ...quotePayload, quoteId: "q-second" },
+        callData: CALL_DATA,
+        prompt: "Second attempt",
+        title: "Tape 2"
+      }),
+      (err: unknown) => err instanceof CoverPendingPaymentError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    // 4. Tab closed IMMEDIATELY after sendCalls (before txHash returns), then resumed with 0 extra charges.
+    const storage = makeMemoryStorage();
+    const tab1Result = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient({
+        waitForCallsStatus: async () => {
+          throw new Error("Tab closed before receipt returned");
+        }
+      }),
+      storage,
+      walletAddress: WALLET_A,
+      nowMs: 1100_000,
+      quote: quotePayload,
+      callData: CALL_DATA,
+      prompt: "Interrupted smart wallet cover",
+      title: "Midnight Tape"
+    });
+    assert.equal(sendCallsCount, 1);
+    assert.equal(tab1Result.outcome, "calls_pending");
+
+    // Verify callsId is durably persisted while txHash is still absent.
+    const persistedAfterClose = readPendingCoverPayment(storage, WALLET_A);
+    assert.ok(persistedAfterClose);
+    assert.equal(persistedAfterClose.stage, "calls_submitted");
+    assert.equal(persistedAfterClose.callsId, CALLS_ID);
+    assert.equal(persistedAfterClose.txHash, undefined);
+
+    // Reconciling on fresh tab reload preserves the calls_submitted entry.
+    const rehydrated = mergeRecoverablePendingPayment({
+      localPending: persistedAfterClose,
+      serverPendingQuotes: [],
+      existingJobs: []
+    });
+    assert.ok(rehydrated);
+    assert.equal(rehydrated.stage, "calls_submitted");
+    assert.equal(rehydrated.callsId, CALLS_ID);
+
+    // Attempting a NEW payment while calls_submitted is unresolved must be blocked.
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage,
+        walletAddress: WALLET_A,
+        nowMs: 1110_000,
+        quote: { ...quotePayload, quoteId: "q-new-charge" },
+        callData: CALL_DATA,
+        prompt: "Duplicate charge attempt",
+        title: "Dup"
+      }),
+      (err: unknown) => err instanceof CoverPendingPaymentError
+    );
+    assert.equal(sendCallsCount, 1);
+
+    // Fresh tab resumes via callsId — sendCalls MUST NOT run again.
+    const resumed = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient(),
+      storage,
+      walletAddress: WALLET_A,
+      existingPending: rehydrated
+    });
+    assert.equal(sendCallsCount, 1, "resuming callsId must never trigger a second sendCalls");
+    assert.equal(resumed.outcome, "tx_ready");
+    if (resumed.outcome !== "tx_ready") return;
+    assert.equal(resumed.txHash, TX_5);
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.stage, "tx_submitted");
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.txHash, TX_5);
+
+    // Complete server claim -> generate -> idempotent Grove commit with 1 receipt & 1 job.
+    const claim = await claimPaidCoverJob({
+      quote: q, txHash: resumed.txHash, logIndex: 0, blockNumber: 106, blockTimeSec: 1120,
+      prompt: resumed.pending.prompt, title: resumed.pending.title,
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    const gen = await executeCoverJobGeneration({
+      jobId: claim.job.job_id,
+      walletAddress: WALLET_A,
+      config: { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 },
+      deps: { generateImpl: async () => ({ base64: Buffer.from("resumed-cover").toString("base64"), mimeType: "image/jpeg" }) }
+    });
+    assert.equal(gen.ok, true);
+    let uploads = 0;
+    const commit = await commitCoverJobToGrove({
+      jobId: claim.job.job_id,
+      walletAddress: WALLET_A,
+      uploaderOverride: async () => {
+        uploads++;
+        return { uri: "lens://resumed-cover", storageKey: "resumed-cover", url: "https://api.grove.storage/resumed-cover" };
+      }
+    });
+    assert.equal(commit.ok, true);
+    assert.equal(uploads, 1);
+    assert.equal((await sqlAll("SELECT * FROM paid_tx_receipts")).length, 1);
+    assert.equal((await sqlAll("SELECT * FROM mixtape_cover_jobs")).length, 1);
+
+    // 5. On-chain failure on resume clears pending state so user is not stuck.
+    const failStorage = makeMemoryStorage();
+    const qFail = { ...quotePayload, quoteId: "q-fail" };
+    const failSubmit = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient({
+        waitForCallsStatus: async () => ({ status: "failure" })
+      }),
+      storage: failStorage,
+      walletAddress: WALLET_A,
+      nowMs: 1100_000,
+      quote: qFail,
+      callData: CALL_DATA,
+      prompt: "Fail test",
+      title: "Fail"
+    });
+    assert.equal(failSubmit.outcome, "failed");
+    assert.equal(readPendingCoverPayment(failStorage, WALLET_A), null);
   });
 });

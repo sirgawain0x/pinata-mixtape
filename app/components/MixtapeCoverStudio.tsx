@@ -1,17 +1,21 @@
 "use client";
 
 import { usePrivy, useWallets } from "@privy-io/react-auth";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { encodeFunctionData, erc20Abi, formatUnits, type Address, type Hex } from "viem";
 import { alchemyPolicyId, chainId as appChainId } from "../../lib/chain";
 import {
+  assertNoUnresolvedPendingPayment,
   classifyGenerateResponse,
   clearPendingCoverPayment,
+  isUserRejectedError,
   mergeRecoverablePendingPayment,
   readPendingCoverPayment,
   selectMatchingWalletForQuote,
-  writePendingCoverPayment,
-  type PendingCoverPayment
+  submitOrResumeSmartWalletCoverPayment,
+  writeVerifiedPendingCoverPayment,
+  type PendingCoverPayment,
+  type SmartWalletCallsClient
 } from "../../lib/mixtape-cover/client-flow";
 import { resolveMixCoverDisplayUrl } from "../../lib/mixtape-cover/cover-url";
 import type {
@@ -95,6 +99,7 @@ export default function MixtapeCoverStudio({
   const [recoverableJobs, setRecoverableJobs] = useState<CoverJobSummary[]>([]);
   const [pendingPayment, setPendingPayment] = useState<PendingCoverPayment | null>(null);
   const [appliedGroveUri, setAppliedGroveUri] = useState<string>(currentCoverUrl ?? "");
+  const actionLockRef = useRef(false);
 
   const busy = step !== "idle";
 
@@ -155,7 +160,6 @@ export default function MixtapeCoverStudio({
         }
       }
     } catch {
-      // Fall back to locally cached pending payment if recoverable endpoint is temporarily unreachable.
       if (signedInWallet) {
         const localPending = readPendingCoverPayment(browserStorage(), signedInWallet);
         if (localPending) setPendingPayment(localPending);
@@ -182,92 +186,20 @@ export default function MixtapeCoverStudio({
     void loadRecoverable();
   }, [loadRecoverable]);
 
-  const sendErc20Transfer = useCallback(
-    async (quote: CoverQuoteResponse): Promise<Hex> => {
-      const data = encodeFunctionData({
-        abi: erc20Abi,
-        functionName: "transfer",
-        args: [quote.treasuryAddress as Address, BigInt(quote.amountWei)]
-      });
-
-      const directWallet = selectMatchingWalletForQuote(wallets, quote.walletAddress);
-      if (directWallet) {
-        if (typeof directWallet.switchChain === "function") {
-          await directWallet.switchChain(quote.chainId);
-        }
-        const provider = await directWallet.getEthereumProvider();
-        const accounts = (await provider
-          .request({ method: "eth_accounts" })
-          .catch(() => [])) as string[];
-        if (
-          Array.isArray(accounts) &&
-          accounts.length > 0 &&
-          accounts[0]!.toLowerCase() !== quote.walletAddress.toLowerCase()
-        ) {
-          throw new Error(
-            `Wallet switched to ${accounts[0]}. Switch back to ${quote.walletAddress} before paying CRTVAI.`
-          );
-        }
-
-        const txHash = (await provider.request({
-          method: "eth_sendTransaction",
-          params: [
-            {
-              from: quote.walletAddress,
-              to: quote.tokenAddress,
-              data
-            }
-          ]
-        })) as Hex;
-
-        if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
-          throw new Error("Wallet did not return a valid transaction hash.");
-        }
-        return txHash;
-      }
-
-      // Check whether the user's Privy signer controls an Alchemy Smart Account matching the quote.
-      const signer =
-        wallets.find((w) => w.walletClientType === "privy" || w.walletClientType === "privy-v2") ??
-        wallets.find((w) => w.type === "ethereum");
-      if (signer && appChainId === quote.chainId) {
-        const smartClient = await createAlchemySmartWalletClient(signer, {
-          accessToken: await getAccessToken().catch(() => null)
-        });
-        const smartAccount = await smartClient.requestAccount({
-          creationHint: { accountType: "sma-b" }
-        });
-        if (smartAccount.address.toLowerCase() !== quote.walletAddress.toLowerCase()) {
-          throw new Error(
-            `Quoted wallet ${quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
-          );
-        }
-        const callResult = await smartClient.sendCalls({
-          account: smartAccount.address,
-          calls: [{ to: quote.tokenAddress, data }],
-          ...(alchemyPolicyId ? { capabilities: { paymaster: { policyId: alchemyPolicyId } } } : {})
-        });
-        const status = await smartClient.waitForCallsStatus({ id: callResult.id });
-        if (status.status === "failure") {
-          throw new Error("Smart wallet transfer failed on-chain.");
-        }
-        const txHash = status.receipts?.[0]?.transactionHash as Hex | undefined;
-        if (status.status !== "success" || !txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
-          throw new Error("Smart wallet transaction confirmation is still pending.");
-        }
-        return txHash;
-      }
-
-      // Never fall back to a different connected wallet that would fail server verification.
-      throw new Error(
-        `Quoted wallet ${quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
-      );
-    },
-    [getAccessToken, wallets]
-  );
+  const getSmartWalletSigner = useCallback(() => {
+    return (
+      wallets.find((w) => w.walletClientType === "privy" || w.walletClientType === "privy-v2") ??
+      wallets.find((w) => w.type === "ethereum") ??
+      null
+    );
+  }, [wallets]);
 
   const submitGenerateForPayment = useCallback(
     async (payment: PendingCoverPayment, promptOverride?: string, titleOverride?: string) => {
+      if (!payment.txHash) {
+        setErrorMessage("Payment confirmation is still pending. Check pending payment shortly.");
+        return;
+      }
       const effectivePrompt = (promptOverride ?? payment.prompt).trim();
       if (effectivePrompt.length < 3) {
         setErrorMessage("Enter a cover prompt (at least 3 characters) to finish your paid cover.");
@@ -276,14 +208,14 @@ export default function MixtapeCoverStudio({
       const effectiveTitle = (titleOverride ?? payment.title).trim();
       const updatedPayment: PendingCoverPayment = {
         ...payment,
+        stage: "tx_submitted",
         prompt: effectivePrompt,
         title: effectiveTitle
       };
       setPendingPayment(updatedPayment);
-      writePendingCoverPayment(browserStorage(), updatedPayment);
+      writeVerifiedPendingCoverPayment(browserStorage(), updatedPayment);
 
       const headers = await authHeaders();
-      // Best-effort sync to server so another tab/refresh also sees this submitted txHash.
       try {
         await fetch(`${API_BASE}/quote`, {
           method: "PATCH",
@@ -296,7 +228,7 @@ export default function MixtapeCoverStudio({
           })
         });
       } catch {
-        // localStorage remains the fallback until the server is reachable.
+        // localStorage remains the verified fallback until the server is reachable.
       }
 
       setStep("confirming_tx");
@@ -375,27 +307,93 @@ export default function MixtapeCoverStudio({
     [authHeaders, config?.chainName, loadRecoverable]
   );
 
+  const resumePendingCalls = useCallback(
+    async (payment: PendingCoverPayment) => {
+      if (!payment.callsId) return;
+      const signer = getSmartWalletSigner();
+      if (!signer || appChainId !== payment.chainId) {
+        throw new Error(
+          `Reconnect wallet ${payment.walletAddress} on ${config?.chainName || "Base Sepolia"} to check your pending transaction.`
+        );
+      }
+      setStep("confirming_tx");
+      setStatusMessage(
+        `Checking pending smart wallet transfer on ${config?.chainName || "Base Sepolia"}…`
+      );
+      const smartClient = (await createAlchemySmartWalletClient(signer, {
+        accessToken: await getAccessToken().catch(() => null)
+      })) as unknown as SmartWalletCallsClient;
+
+      const result = await submitOrResumeSmartWalletCoverPayment({
+        client: smartClient,
+        storage: browserStorage(),
+        walletAddress: payment.walletAddress,
+        existingPending: payment,
+        onPendingChange: setPendingPayment
+      });
+
+      if (result.outcome === "failed") {
+        setStatusMessage("");
+        setErrorMessage(result.message);
+        return;
+      }
+      if (result.outcome === "calls_pending") {
+        setStatusMessage(result.message);
+        setErrorMessage("");
+        return;
+      }
+      await submitGenerateForPayment(result.pending, prompt, title);
+    },
+    [config?.chainName, getAccessToken, getSmartWalletSigner, prompt, submitGenerateForPayment, title]
+  );
+
+  const handleCheckPending = useCallback(async () => {
+    if (actionLockRef.current || !pendingPayment) return;
+    actionLockRef.current = true;
+    setErrorMessage("");
+    try {
+      if (pendingPayment.stage === "calls_submitted" && pendingPayment.callsId) {
+        await resumePendingCalls(pendingPayment);
+      } else if (pendingPayment.stage === "tx_submitted" && pendingPayment.txHash) {
+        setStep("confirming_tx");
+        await submitGenerateForPayment(pendingPayment, prompt, title);
+      } else {
+        setStatusMessage("");
+        setErrorMessage(
+          "Previous wallet prompt was interrupted before a transaction ID returned. Check your wallet history before discarding this quote."
+        );
+      }
+    } catch (error) {
+      setStatusMessage("");
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not check pending payment right now. Do not pay again."
+      );
+    } finally {
+      setStep("idle");
+      actionLockRef.current = false;
+    }
+  }, [pendingPayment, prompt, resumePendingCalls, submitGenerateForPayment, title]);
+
+  const handleDiscardInterruptedInitiation = useCallback(() => {
+    if (actionLockRef.current || !pendingPayment || pendingPayment.stage !== "initiating") {
+      return;
+    }
+    clearPendingCoverPayment(browserStorage(), pendingPayment.walletAddress);
+    setPendingPayment(null);
+    setStatusMessage("");
+    setErrorMessage("");
+  }, [pendingPayment]);
+
   const handleGenerate = useCallback(async () => {
-    if (busy) return;
+    if (actionLockRef.current) return;
     if (!authenticated) {
       login();
       return;
     }
     if (pendingPayment) {
-      setErrorMessage("");
-      setStep("confirming_tx");
-      try {
-        await submitGenerateForPayment(pendingPayment, prompt, title);
-      } catch (error) {
-        setStatusMessage("");
-        setErrorMessage(
-          error instanceof Error
-            ? error.message
-            : "Could not verify pending payment. Do not pay again — retry shortly."
-        );
-      } finally {
-        setStep("idle");
-      }
+      await handleCheckPending();
       return;
     }
 
@@ -409,11 +407,13 @@ export default function MixtapeCoverStudio({
       return;
     }
 
+    actionLockRef.current = true;
     setErrorMessage("");
     setStatusMessage("Requesting payment quote…");
     setStep("quoting");
 
     try {
+      const storage = browserStorage();
       const headers = await authHeaders();
       const quoteRes = await fetch(`${API_BASE}/quote`, {
         method: "POST",
@@ -426,6 +426,8 @@ export default function MixtapeCoverStudio({
       }
 
       setSignedInWallet(quoteData.walletAddress);
+      // Cross-tab double-pay guard before touching the wallet.
+      assertNoUnresolvedPendingPayment(storage, quoteData.walletAddress);
 
       if (BigInt(quoteData.balanceWei) < BigInt(quoteData.amountWei)) {
         const needed = formatToken(quoteData.amountWei, config.tokenDecimals);
@@ -435,66 +437,157 @@ export default function MixtapeCoverStudio({
         );
       }
 
-      setStep("awaiting_wallet");
-      setStatusMessage(
-        `Confirm ${formatToken(quoteData.amountWei, config.tokenDecimals)} ${config.tokenSymbol} transfer in your wallet…`
+      const callData = encodeFunctionData({
+        abi: erc20Abi,
+        functionName: "transfer",
+        args: [quoteData.treasuryAddress as Address, BigInt(quoteData.amountWei)]
+      });
+
+      const directWallet = selectMatchingWalletForQuote(wallets, quoteData.walletAddress);
+      if (directWallet) {
+        if (typeof directWallet.switchChain === "function") {
+          await directWallet.switchChain(quoteData.chainId);
+        }
+        const provider = await directWallet.getEthereumProvider();
+        const accounts = (await provider
+          .request({ method: "eth_accounts" })
+          .catch(() => [])) as string[];
+        if (
+          Array.isArray(accounts) &&
+          accounts.length > 0 &&
+          accounts[0]!.toLowerCase() !== quoteData.walletAddress.toLowerCase()
+        ) {
+          throw new Error(
+            `Wallet switched to ${accounts[0]}. Switch back to ${quoteData.walletAddress} before paying CRTVAI.`
+          );
+        }
+        if (Date.now() >= quoteData.expiresAtSec * 1000) {
+          throw new Error("Price quote expired before payment. Request a fresh quote.");
+        }
+
+        const initiatingPending: PendingCoverPayment = {
+          stage: "initiating",
+          quoteId: quoteData.quoteId,
+          chainId: quoteData.chainId,
+          walletAddress: quoteData.walletAddress,
+          amountWei: quoteData.amountWei,
+          prompt: trimmedPrompt,
+          title: title.trim(),
+          createdAtMs: Date.now(),
+          expiresAtSec: quoteData.expiresAtSec
+        };
+        // Persist & verify BEFORE prompting the wallet transfer.
+        writeVerifiedPendingCoverPayment(storage, initiatingPending);
+        setPendingPayment(initiatingPending);
+
+        setStep("awaiting_wallet");
+        setStatusMessage(
+          `Confirm ${formatToken(quoteData.amountWei, config.tokenDecimals)} ${config.tokenSymbol} transfer in your wallet…`
+        );
+
+        let txHash: Hex;
+        try {
+          txHash = (await provider.request({
+            method: "eth_sendTransaction",
+            params: [
+              {
+                from: quoteData.walletAddress,
+                to: quoteData.tokenAddress,
+                data: callData
+              }
+            ]
+          })) as Hex;
+        } catch (error) {
+          if (isUserRejectedError(error)) {
+            clearPendingCoverPayment(storage, quoteData.walletAddress);
+            setPendingPayment(null);
+          }
+          throw error;
+        }
+
+        if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+          throw new Error(
+            "Wallet did not return a valid transaction hash. Check your wallet history before retrying."
+          );
+        }
+
+        const submittedPending: PendingCoverPayment = {
+          ...initiatingPending,
+          stage: "tx_submitted",
+          txHash
+        };
+        writeVerifiedPendingCoverPayment(storage, submittedPending);
+        setPendingPayment(submittedPending);
+        await submitGenerateForPayment(submittedPending, trimmedPrompt, title.trim());
+        return;
+      }
+
+      // Smart Wallet path reusing PlaylistCheckout's pre-hash callsId persistence pattern.
+      const signer = getSmartWalletSigner();
+      if (signer && appChainId === quoteData.chainId) {
+        setStep("awaiting_wallet");
+        setStatusMessage(
+          `Confirm ${formatToken(quoteData.amountWei, config.tokenDecimals)} ${config.tokenSymbol} transfer in your wallet…`
+        );
+        const smartClient = (await createAlchemySmartWalletClient(signer, {
+          accessToken: await getAccessToken().catch(() => null)
+        })) as unknown as SmartWalletCallsClient;
+
+        const result = await submitOrResumeSmartWalletCoverPayment({
+          client: smartClient,
+          storage,
+          walletAddress: quoteData.walletAddress,
+          paymasterPolicyId: alchemyPolicyId,
+          quote: quoteData,
+          callData,
+          prompt: trimmedPrompt,
+          title: title.trim(),
+          onPendingChange: setPendingPayment
+        });
+
+        if (result.outcome === "failed") {
+          setStatusMessage("");
+          setErrorMessage(result.message);
+          return;
+        }
+        if (result.outcome === "calls_pending") {
+          setStatusMessage(result.message);
+          setErrorMessage("");
+          return;
+        }
+        await submitGenerateForPayment(result.pending, trimmedPrompt, title.trim());
+        return;
+      }
+
+      throw new Error(
+        `Quoted wallet ${quoteData.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
       );
-      const txHash = await sendErc20Transfer(quoteData);
-
-      const newPending: PendingCoverPayment = {
-        quoteId: quoteData.quoteId,
-        txHash,
-        chainId: quoteData.chainId,
-        walletAddress: quoteData.walletAddress,
-        amountWei: quoteData.amountWei,
-        prompt: trimmedPrompt,
-        title: title.trim(),
-        createdAtMs: Date.now()
-      };
-      setPendingPayment(newPending);
-      writePendingCoverPayment(browserStorage(), newPending);
-
-      await submitGenerateForPayment(newPending, trimmedPrompt, title.trim());
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not generate cover.");
       setStatusMessage("");
     } finally {
       setStep("idle");
+      actionLockRef.current = false;
     }
   }, [
     authHeaders,
     authenticated,
-    busy,
     config,
+    getAccessToken,
+    getSmartWalletSigner,
+    handleCheckPending,
     login,
     pendingPayment,
     prompt,
-    sendErc20Transfer,
     submitGenerateForPayment,
-    title
+    title,
+    wallets
   ]);
-
-  const handleCheckPending = useCallback(async () => {
-    if (busy || !pendingPayment) return;
-    setErrorMessage("");
-    setStep("confirming_tx");
-    try {
-      await submitGenerateForPayment(pendingPayment, prompt, title);
-    } catch (error) {
-      setStatusMessage("");
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not check pending payment right now. Do not pay again."
-      );
-    } finally {
-      setStep("idle");
-    }
-  }, [busy, pendingPayment, prompt, submitGenerateForPayment, title]);
 
   const handleRetryFree = useCallback(
     async (job: CoverJobSummary) => {
-      if (busy) return;
+      if (actionLockRef.current) return;
+      actionLockRef.current = true;
       setErrorMessage("");
       setStatusMessage("Retrying your paid cover job (0 CRTVAI)…");
       setStep("generating");
@@ -526,13 +619,15 @@ export default function MixtapeCoverStudio({
         setStatusMessage("");
       } finally {
         setStep("idle");
+        actionLockRef.current = false;
       }
     },
-    [authHeaders, busy, loadRecoverable, prompt, title]
+    [authHeaders, loadRecoverable, prompt, title]
   );
 
   const handleUseThisCover = useCallback(async () => {
-    if (!activeJob || activeJob.status !== "succeeded" || busy) return;
+    if (!activeJob || activeJob.status !== "succeeded" || actionLockRef.current) return;
+    actionLockRef.current = true;
     setErrorMessage("");
     setStatusMessage("Saving cover to Lens Grove…");
     setStep("committing");
@@ -579,8 +674,9 @@ export default function MixtapeCoverStudio({
       setStatusMessage("");
     } finally {
       setStep("idle");
+      actionLockRef.current = false;
     }
-  }, [activeJob, authHeaders, busy, loadRecoverable, onUseCover]);
+  }, [activeJob, authHeaders, loadRecoverable, onUseCover]);
 
   const priceLabel =
     config?.generatePriceWei
@@ -631,20 +727,47 @@ export default function MixtapeCoverStudio({
 
         {pendingPayment ? (
           <div className="mt-cover-recovery" role="status">
-            <p>
-              <strong>Pending {config?.tokenSymbol || "CRTVAI"} payment found.</strong>{" "}
-              Do not pay again. Finish confirming tx{" "}
-              <code>{pendingPayment.txHash.slice(0, 10)}…{pendingPayment.txHash.slice(-6)}</code>{" "}
-              at no extra cost.
-            </p>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={busy}
-              onClick={() => void handleCheckPending()}
-            >
-              Check pending payment (0 {config?.tokenSymbol || "CRTVAI"})
-            </button>
+            {pendingPayment.stage === "tx_submitted" && pendingPayment.txHash ? (
+              <p>
+                <strong>Pending {config?.tokenSymbol || "CRTVAI"} payment found.</strong>{" "}
+                Do not pay again. Finish confirming tx{" "}
+                <code>{pendingPayment.txHash.slice(0, 10)}…{pendingPayment.txHash.slice(-6)}</code>{" "}
+                at no extra cost.
+              </p>
+            ) : pendingPayment.stage === "calls_submitted" && pendingPayment.callsId ? (
+              <p>
+                <strong>Pending smart wallet submission found.</strong>{" "}
+                Do not pay again. Resume confirming submission{" "}
+                <code>{pendingPayment.callsId.slice(0, 10)}…{pendingPayment.callsId.slice(-6)}</code>{" "}
+                at no extra cost.
+              </p>
+            ) : (
+              <p>
+                <strong>Interrupted payment prompt found.</strong>{" "}
+                A wallet prompt started for quote{" "}
+                <code>{pendingPayment.quoteId.slice(0, 8)}…</code> before confirmation returned.
+                Check your wallet history before discarding it.
+              </p>
+            )}
+            {pendingPayment.stage === "initiating" ? (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={handleDiscardInterruptedInitiation}
+              >
+                I did not confirm — discard quote
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={() => void handleCheckPending()}
+              >
+                Check pending payment (0 {config?.tokenSymbol || "CRTVAI"})
+              </button>
+            )}
           </div>
         ) : null}
 
@@ -701,10 +824,14 @@ export default function MixtapeCoverStudio({
             <button
               type="button"
               className="mt-primary"
-              disabled={busy}
+              disabled={busy || pendingPayment.stage === "initiating"}
               onClick={() => void handleCheckPending()}
             >
-              {busy ? loadingLabel : `Check pending payment (0 ${config?.tokenSymbol || "CRTVAI"})`}
+              {busy
+                ? loadingLabel
+                : pendingPayment.stage === "initiating"
+                  ? "Resolve interrupted quote above"
+                  : `Check pending payment (0 ${config?.tokenSymbol || "CRTVAI"})`}
             </button>
           ) : (
             <button

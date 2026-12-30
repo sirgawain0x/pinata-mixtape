@@ -1,21 +1,52 @@
 import type {
   CoverApiErrorPayload,
   CoverJobSummary,
+  CoverQuoteResponse,
   PendingSubmittedQuote
 } from "./types";
 
+export type PendingPaymentStage = "initiating" | "calls_submitted" | "tx_submitted";
+
 export type PendingCoverPayment = {
+  stage: PendingPaymentStage;
   quoteId: string;
-  txHash: `0x${string}`;
   chainId: number;
   walletAddress: `0x${string}`;
   amountWei: string;
   prompt: string;
   title: string;
   createdAtMs: number;
+  expiresAtSec?: number;
+  callsId?: `0x${string}`;
+  txHash?: `0x${string}`;
 };
 
 export type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+export class CoverStorageUnavailableError extends Error {
+  readonly code = "STORAGE_UNAVAILABLE";
+
+  constructor(
+    message = "Browser storage is required to protect your CRTVAI payment across page refreshes. Enable storage and try again."
+  ) {
+    super(message);
+    this.name = "CoverStorageUnavailableError";
+  }
+}
+
+export class CoverPendingPaymentError extends Error {
+  readonly code = "PENDING_PAYMENT_EXISTS";
+
+  constructor(
+    message = "A CRTVAI cover payment is already pending for this wallet. Check the pending payment before starting another."
+  ) {
+    super(message);
+    this.name = "CoverPendingPaymentError";
+  }
+}
+
+const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const CALLS_ID_RE = /^0x[0-9a-fA-F]+$/;
 
 const TERMINAL_PAYMENT_ERROR_CODES = new Set([
   "PAYMENT_TX_FAILED",
@@ -43,6 +74,22 @@ export function pendingCoverStorageKey(walletAddress: string): string {
   return `mixtape:cover:pending:${walletAddress.trim().toLowerCase()}`;
 }
 
+export function isUserRejectedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; message?: unknown; cause?: { code?: unknown } };
+  if (err.code === 4001 || err.code === "ACTION_REJECTED" || err.cause?.code === 4001) {
+    return true;
+  }
+  const msg = typeof err.message === "string" ? err.message.toLowerCase() : "";
+  return (
+    msg.includes("user rejected") ||
+    msg.includes("user denied") ||
+    msg.includes("rejected the request") ||
+    msg.includes("user cancelled") ||
+    msg.includes("user canceled")
+  );
+}
+
 export function readPendingCoverPayment(
   storage: StorageLike | null | undefined,
   walletAddress: string
@@ -54,38 +101,89 @@ export function readPendingCoverPayment(
     const parsed = JSON.parse(raw) as Partial<PendingCoverPayment>;
     if (
       typeof parsed?.quoteId !== "string" ||
-      typeof parsed?.txHash !== "string" ||
-      !/^0x[0-9a-fA-F]{64}$/.test(parsed.txHash) ||
+      !parsed.quoteId ||
       typeof parsed?.chainId !== "number" ||
       typeof parsed?.walletAddress !== "string" ||
-      typeof parsed?.amountWei !== "string"
+      !parsed.walletAddress ||
+      typeof parsed?.amountWei !== "string" ||
+      !parsed.amountWei
     ) {
       return null;
     }
+
+    const validTxHash =
+      typeof parsed.txHash === "string" && TX_HASH_RE.test(parsed.txHash)
+        ? (parsed.txHash as `0x${string}`)
+        : undefined;
+    const validCallsId =
+      typeof parsed.callsId === "string" && CALLS_ID_RE.test(parsed.callsId)
+        ? (parsed.callsId as `0x${string}`)
+        : undefined;
+
+    // Backwards compatibility for pre-stage entries that stored txHash directly.
+    const stage: PendingPaymentStage | null =
+      parsed.stage === "initiating" ||
+      parsed.stage === "calls_submitted" ||
+      parsed.stage === "tx_submitted"
+        ? parsed.stage
+        : validTxHash
+          ? "tx_submitted"
+          : null;
+
+    if (!stage) return null;
+    if (stage === "tx_submitted" && !validTxHash) return null;
+    if (stage === "calls_submitted" && !validCallsId) return null;
+
     return {
+      stage,
       quoteId: parsed.quoteId,
-      txHash: parsed.txHash as `0x${string}`,
       chainId: parsed.chainId,
       walletAddress: parsed.walletAddress as `0x${string}`,
       amountWei: parsed.amountWei,
       prompt: typeof parsed.prompt === "string" ? parsed.prompt : "",
       title: typeof parsed.title === "string" ? parsed.title : "",
-      createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now()
+      createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
+      ...(typeof parsed.expiresAtSec === "number" ? { expiresAtSec: parsed.expiresAtSec } : {}),
+      ...(validCallsId ? { callsId: validCallsId } : {}),
+      ...(validTxHash ? { txHash: validTxHash } : {})
     };
   } catch {
     return null;
   }
 }
 
-export function writePendingCoverPayment(
+/**
+ * Persists a pending payment record and verifies it via immediate read-back.
+ * Fails closed before any wallet transaction if browser storage cannot durably persist it.
+ */
+export function writeVerifiedPendingCoverPayment(
   storage: StorageLike | null | undefined,
   pending: PendingCoverPayment
 ): void {
-  if (!storage) return;
+  if (!storage) {
+    throw new CoverStorageUnavailableError();
+  }
+  const key = pendingCoverStorageKey(pending.walletAddress);
   try {
-    storage.setItem(pendingCoverStorageKey(pending.walletAddress), JSON.stringify(pending));
+    storage.setItem(key, JSON.stringify(pending));
   } catch {
-    // Non-fatal if storage is unavailable/full.
+    throw new CoverStorageUnavailableError();
+  }
+
+  const readBack = readPendingCoverPayment(storage, pending.walletAddress);
+  const callsMatch = pending.callsId ? readBack?.callsId === pending.callsId : true;
+  const txMatch = pending.txHash
+    ? readBack?.txHash?.toLowerCase() === pending.txHash.toLowerCase()
+    : true;
+  if (
+    !readBack ||
+    readBack.quoteId !== pending.quoteId ||
+    readBack.stage !== pending.stage ||
+    readBack.walletAddress.toLowerCase() !== pending.walletAddress.toLowerCase() ||
+    !callsMatch ||
+    !txMatch
+  ) {
+    throw new CoverStorageUnavailableError();
   }
 }
 
@@ -102,8 +200,22 @@ export function clearPendingCoverPayment(
 }
 
 /**
+ * Blocks initiating a second payment while an earlier payment for this wallet is unresolved.
+ */
+export function assertNoUnresolvedPendingPayment(
+  storage: StorageLike | null | undefined,
+  walletAddress: string,
+  allowQuoteId?: string
+): void {
+  const existing = readPendingCoverPayment(storage, walletAddress);
+  if (existing && existing.quoteId !== allowQuoteId) {
+    throw new CoverPendingPaymentError();
+  }
+}
+
+/**
  * Reconciles browser-persisted pending payments against server-tracked quotes and jobs.
- * Once a quote/tx exists as a `mixtape_cover_jobs` row, it is handled via `existingJobs`.
+ * Preserves pre-hash `initiating` and `calls_submitted` states across refreshes.
  */
 export function mergeRecoverablePendingPayment(params: {
   localPending: PendingCoverPayment | null;
@@ -123,8 +235,10 @@ export function mergeRecoverablePendingPayment(params: {
     const localMatches =
       params.localPending &&
       (params.localPending.quoteId === unclaimedServer.quoteId ||
-        params.localPending.txHash.toLowerCase() === unclaimedServer.txHash.toLowerCase());
+        (params.localPending.txHash &&
+          params.localPending.txHash.toLowerCase() === unclaimedServer.txHash.toLowerCase()));
     return {
+      stage: "tx_submitted",
       quoteId: unclaimedServer.quoteId,
       txHash: unclaimedServer.txHash,
       chainId: unclaimedServer.chainId,
@@ -136,19 +250,189 @@ export function mergeRecoverablePendingPayment(params: {
       title:
         unclaimedServer.title ||
         (localMatches ? params.localPending!.title : ""),
-      createdAtMs: unclaimedServer.submittedAtSec * 1000
+      createdAtMs: unclaimedServer.submittedAtSec * 1000,
+      expiresAtSec: unclaimedServer.expiresAtSec,
+      ...(localMatches && params.localPending!.callsId
+        ? { callsId: params.localPending!.callsId }
+        : {})
     };
   }
 
-  if (
-    params.localPending &&
-    !jobQuoteIds.has(params.localPending.quoteId) &&
-    !jobTxHashes.has(params.localPending.txHash.toLowerCase())
-  ) {
-    return params.localPending;
+  if (params.localPending) {
+    const matchesExistingJob =
+      jobQuoteIds.has(params.localPending.quoteId) ||
+      Boolean(
+        params.localPending.txHash &&
+          jobTxHashes.has(params.localPending.txHash.toLowerCase())
+      );
+    if (!matchesExistingJob) {
+      return params.localPending;
+    }
   }
 
   return null;
+}
+
+export type SmartWalletCallsClient = {
+  requestAccount: (args: { creationHint: { accountType: "sma-b" } }) => Promise<{ address: string }>;
+  sendCalls: (args: {
+    account: `0x${string}`;
+    calls: Array<{ to: `0x${string}`; data: `0x${string}` }>;
+    capabilities?: { paymaster: { policyId: string } };
+  }) => Promise<{ id: `0x${string}` }>;
+  waitForCallsStatus: (args: { id: `0x${string}` }) => Promise<{
+    status: string;
+    receipts?: Array<{ transactionHash?: string }>;
+  }>;
+};
+
+export type SmartWalletCoverPaymentResult =
+  | { outcome: "tx_ready"; pending: PendingCoverPayment; txHash: `0x${string}` }
+  | { outcome: "calls_pending"; pending: PendingCoverPayment; message: string }
+  | { outcome: "failed"; message: string };
+
+/**
+ * Reuses PlaylistCheckout's pre-hash recovery pattern for Alchemy Smart Wallet cover payments:
+ * 1. Blocks if any unresolved payment already exists in storage (cross-tab guard).
+ * 2. Verifies exact smart-account address & quote expiry.
+ * 3. Writes & verifies `stage: "initiating"` BEFORE calling `sendCalls`.
+ * 4. Immediately writes & verifies `stage: "calls_submitted", callsId` AFTER `sendCalls`.
+ * 5. On resume, skips `sendCalls` and calls `waitForCallsStatus({ id: callsId })` directly.
+ */
+export async function submitOrResumeSmartWalletCoverPayment(params: {
+  client: SmartWalletCallsClient;
+  storage: StorageLike | null | undefined;
+  walletAddress: `0x${string}`;
+  paymasterPolicyId?: string;
+  nowMs?: number;
+  // Fresh submission parameters (required when `existingPending` is omitted).
+  quote?: CoverQuoteResponse;
+  callData?: `0x${string}`;
+  prompt?: string;
+  title?: string;
+  // Resume parameters.
+  existingPending?: PendingCoverPayment;
+  onPendingChange?: (pending: PendingCoverPayment | null) => void;
+}): Promise<SmartWalletCoverPaymentResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const account = await params.client.requestAccount({
+    creationHint: { accountType: "sma-b" }
+  });
+  if (account.address.toLowerCase() !== params.walletAddress.toLowerCase()) {
+    throw new Error(
+      `Quoted wallet ${params.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
+    );
+  }
+
+  let currentPending: PendingCoverPayment;
+
+  if (params.existingPending?.callsId) {
+    if (params.existingPending.walletAddress.toLowerCase() !== params.walletAddress.toLowerCase()) {
+      throw new Error("Pending payment wallet does not match the connected wallet.");
+    }
+    currentPending = params.existingPending;
+  } else {
+    if (!params.quote || !params.callData) {
+      throw new Error("Payment quote is required to initiate a cover transfer.");
+    }
+    assertNoUnresolvedPendingPayment(params.storage, params.quote.walletAddress);
+    if (params.quote.walletAddress.toLowerCase() !== params.walletAddress.toLowerCase()) {
+      throw new Error(
+        `Quoted wallet ${params.quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
+      );
+    }
+    if (nowMs >= params.quote.expiresAtSec * 1000) {
+      throw new Error("Price quote expired before payment. Request a fresh quote.");
+    }
+
+    const initiatingPending: PendingCoverPayment = {
+      stage: "initiating",
+      quoteId: params.quote.quoteId,
+      chainId: params.quote.chainId,
+      walletAddress: params.quote.walletAddress,
+      amountWei: params.quote.amountWei,
+      prompt: (params.prompt ?? "").trim(),
+      title: (params.title ?? "").trim(),
+      createdAtMs: nowMs,
+      expiresAtSec: params.quote.expiresAtSec
+    };
+
+    // Must persist & verify BEFORE calling sendCalls.
+    writeVerifiedPendingCoverPayment(params.storage, initiatingPending);
+    params.onPendingChange?.(initiatingPending);
+
+    let callResult: { id: `0x${string}` };
+    try {
+      callResult = await params.client.sendCalls({
+        account: params.quote.walletAddress,
+        calls: [{ to: params.quote.tokenAddress, data: params.callData }],
+        ...(params.paymasterPolicyId
+          ? { capabilities: { paymaster: { policyId: params.paymasterPolicyId } } }
+          : {})
+      });
+    } catch (error) {
+      if (isUserRejectedError(error)) {
+        clearPendingCoverPayment(params.storage, params.quote.walletAddress);
+        params.onPendingChange?.(null);
+      }
+      throw error;
+    }
+
+    if (!callResult?.id || !CALLS_ID_RE.test(callResult.id)) {
+      throw new Error(
+        "Wallet did not return a user-operation ID. Do not pay again until you verify your balance."
+      );
+    }
+
+    currentPending = {
+      ...initiatingPending,
+      stage: "calls_submitted",
+      callsId: callResult.id
+    };
+
+    // Persist callsId immediately BEFORE waiting for receipt hash (PlaylistCheckout pattern).
+    writeVerifiedPendingCoverPayment(params.storage, currentPending);
+    params.onPendingChange?.(currentPending);
+  }
+
+  let status: { status: string; receipts?: Array<{ transactionHash?: string }> };
+  try {
+    status = await params.client.waitForCallsStatus({ id: currentPending.callsId! });
+  } catch {
+    return {
+      outcome: "calls_pending",
+      pending: currentPending,
+      message: "Confirmation pending. Do not pay again — click Check pending payment shortly."
+    };
+  }
+
+  if (status.status === "failure" || status.status === "reverted") {
+    clearPendingCoverPayment(params.storage, currentPending.walletAddress);
+    params.onPendingChange?.(null);
+    return {
+      outcome: "failed",
+      message: "Smart wallet transfer failed on-chain. Check your CRTVAI balance before retrying."
+    };
+  }
+
+  const rawHash = status.receipts?.[0]?.transactionHash;
+  if (status.status !== "success" || !rawHash || !TX_HASH_RE.test(rawHash)) {
+    return {
+      outcome: "calls_pending",
+      pending: currentPending,
+      message: "Confirmation pending. Do not pay again — click Check pending payment shortly."
+    };
+  }
+
+  const txHash = rawHash as `0x${string}`;
+  const upgraded: PendingCoverPayment = {
+    ...currentPending,
+    stage: "tx_submitted",
+    txHash
+  };
+  writeVerifiedPendingCoverPayment(params.storage, upgraded);
+  params.onPendingChange?.(upgraded);
+  return { outcome: "tx_ready", pending: upgraded, txHash };
 }
 
 export type GenerateOutcome =
