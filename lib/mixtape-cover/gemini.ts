@@ -43,6 +43,10 @@ function isTimeoutError(error: unknown): boolean {
   );
 }
 
+export function resolveGeminiCoverModel(): string {
+  return process.env.GEMINI_COVER_MODEL?.trim() || "imagen-4.0-generate-001";
+}
+
 /**
  * Server-only Imagen REST call using GEMINI_API_KEY.
  * Credentials are passed solely via the `x-goog-api-key` header and never bundled to the client.
@@ -69,7 +73,7 @@ export async function generateCoverImage(
     );
   }
 
-  const model = process.env.GEMINI_COVER_MODEL?.trim() || "imagen-4.0-generate-001";
+  const model = resolveGeminiCoverModel();
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:predict`;
   const fetchFn = options?.fetchImpl ?? fetch;
 

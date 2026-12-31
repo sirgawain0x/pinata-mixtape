@@ -167,20 +167,26 @@ export default function MixtapeCoverStudio({
     }
   }, [authHeaders, authenticated, signedInWallet]);
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${API_BASE}/config`, { cache: "no-store" })
-      .then(async (response) => {
-        const data = await readJson<CoverConfigResponse>(response);
-        if (!cancelled) setConfig(data);
-      })
-      .catch(() => {
-        if (!cancelled) setConfigError("Could not load cover generator configuration.");
+  const loadConfig = useCallback(async () => {
+    try {
+      const headers = authenticated ? await authHeaders() : undefined;
+      const response = await fetch(`${API_BASE}/config`, {
+        method: "GET",
+        headers,
+        credentials: "same-origin",
+        cache: "no-store"
       });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+      const data = await readJson<CoverConfigResponse>(response);
+      setConfig(data);
+      setConfigError("");
+    } catch {
+      setConfigError("Could not load cover generator configuration.");
+    }
+  }, [authHeaders, authenticated]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
 
   useEffect(() => {
     void loadRecoverable();
@@ -282,7 +288,7 @@ export default function MixtapeCoverStudio({
         setActiveJob(outcome.job);
         setErrorMessage("");
         setStatusMessage("Cover ready! Preview it above and click Use This Cover.");
-        await loadRecoverable();
+        await Promise.all([loadRecoverable(), loadConfig()]);
         return;
       }
 
@@ -304,7 +310,7 @@ export default function MixtapeCoverStudio({
       setStatusMessage("");
       setErrorMessage(outcome.message);
     },
-    [authHeaders, config?.chainName, loadRecoverable]
+    [authHeaders, config?.chainName, loadConfig, loadRecoverable]
   );
 
   const resumePendingCalls = useCallback(
@@ -668,7 +674,7 @@ export default function MixtapeCoverStudio({
           ? "Saved cover attached to your playlist."
           : "Cover saved to Lens Grove and attached to your playlist."
       );
-      await loadRecoverable();
+      await Promise.all([loadRecoverable(), loadConfig()]);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not save cover.");
       setStatusMessage("");
@@ -676,12 +682,15 @@ export default function MixtapeCoverStudio({
       setStep("idle");
       actionLockRef.current = false;
     }
-  }, [activeJob, authHeaders, loadRecoverable, onUseCover]);
+  }, [activeJob, authHeaders, loadConfig, loadRecoverable, onUseCover]);
 
   const priceLabel =
     config?.generatePriceWei
       ? `${formatToken(config.generatePriceWei, config.tokenDecimals)} ${config.tokenSymbol}`
       : null;
+
+  const pilotCapReached =
+    config?.pilotRemainingPaidJobs === 0 && !pendingPayment;
 
   const retryableJob = recoverableJobs.find((job) => job.canRetry);
   const previewSrc =
@@ -712,7 +721,16 @@ export default function MixtapeCoverStudio({
           <p className="mt-cover-meta">
             <span>{config.chainName}</span>
             {priceLabel ? <span> · {priceLabel} per cover</span> : null}
-            {!config.mainnetEnabled ? <span> · Mainnet disabled</span> : null}
+            {config.pilotMode ? (
+              <span>
+                {" "}· Private pilot
+                {typeof config.pilotRemainingPaidJobs === "number"
+                  ? ` (${config.pilotRemainingPaidJobs} paid left)`
+                  : ""}
+              </span>
+            ) : !config.mainnetEnabled ? (
+              <span> · Mainnet disabled</span>
+            ) : null}
           </p>
         ) : null}
       </div>
@@ -837,14 +855,16 @@ export default function MixtapeCoverStudio({
             <button
               type="button"
               className="mt-primary"
-              disabled={busy || !config?.enabled || prompt.trim().length < 3}
+              disabled={busy || !config?.enabled || pilotCapReached || prompt.trim().length < 3}
               onClick={() => void handleGenerate()}
             >
               {busy && step !== "committing"
                 ? loadingLabel
-                : priceLabel
-                  ? `Generate Cover (${priceLabel})`
-                  : "Generate Cover"}
+                : pilotCapReached
+                  ? "Pilot limit reached (recover free)"
+                  : priceLabel
+                    ? `Generate Cover (${priceLabel})`
+                    : "Generate Cover"}
             </button>
           )}
 

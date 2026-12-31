@@ -1,6 +1,12 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../../../lib/mixtape-cover/auth";
-import { assertCoverFeatureEnabled } from "../../../../../../lib/mixtape-cover/config";
-import { getCoverDraftForWallet } from "../../../../../../lib/mixtape-cover/db";
+import {
+  assertCoverWalletAllowed,
+  resolveActiveCoverChainId
+} from "../../../../../../lib/mixtape-cover/config";
+import {
+  assertCoverRuntimeEnabled,
+  getCoverDraftForWallet
+} from "../../../../../../lib/mixtape-cover/db";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -11,10 +17,14 @@ type Context = {
 
 export async function GET(request: Request, context: Context) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
     const { jobId } = await context.params;
     const draft = await getCoverDraftForWallet(jobId, auth.walletAddress);
+    assertCoverWalletAllowed(
+      auth.walletAddress,
+      draft?.chain_id ?? resolveActiveCoverChainId()
+    );
     if (!draft) {
       return Response.json(
         { error: "Cover preview not found.", code: "DRAFT_NOT_FOUND" },

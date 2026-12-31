@@ -1,10 +1,11 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
-  assertCoverFeatureEnabled,
+  assertCoverWalletAllowed,
   resolveActiveCoverChainId,
   SUBMITTED_CONFIRMATION_GRACE_SEC
 } from "../../../../lib/mixtape-cover/config";
 import {
+  assertCoverRuntimeEnabled,
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   toCoverJobSummary
@@ -15,9 +16,10 @@ export const runtime = "nodejs";
 
 export async function GET(request: Request) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
     const chainId = resolveActiveCoverChainId();
+    assertCoverWalletAllowed(auth.walletAddress, chainId);
     const nowMs = Date.now();
     const nowSec = Math.floor(nowMs / 1000);
     const [rows, pendingQuotes] = await Promise.all([

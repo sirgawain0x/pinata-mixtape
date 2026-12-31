@@ -83,7 +83,12 @@ describe("libsql resilience and schema bootstrap fast-path", () => {
       ],
       mix_moments: ["segment_id"],
       creators: [], // Simulate missing metoken_address only.
-      mixtape_cover_quotes: ["submitted_prompt", "submitted_title"]
+      mixtape_cover_quotes: [
+        "submitted_prompt",
+        "submitted_title",
+        "reservation_released_at",
+        "reservation_release_reason"
+      ]
     };
 
     const client = {

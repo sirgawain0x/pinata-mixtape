@@ -5,14 +5,17 @@ import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { Hex } from "viem";
 import { getLibsqlClient, useLibsql } from "../lib/db";
-import { BASE_SEPOLIA_CHAIN_ID } from "../lib/mixtape-cover/config";
+import { BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID } from "../lib/mixtape-cover/config";
 import {
   claimPaidCoverJob,
   createCoverQuote,
   getCoverDraftForWallet,
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
-  recordQuoteSubmittedTx
+  recordQuoteSubmittedTx,
+  releaseCoverQuoteReservation,
+  reserveAndCreateCoverQuote,
+  reserveGeminiCallBudget
 } from "../lib/mixtape-cover/db";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
 import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
@@ -45,6 +48,7 @@ before(async () => {
 });
 
 beforeEach(async () => {
+  await sqlRun("DELETE FROM mixtape_cover_provider_calls");
   await sqlRun("DELETE FROM mixtape_cover_drafts");
   await sqlRun("DELETE FROM mixtape_cover_jobs");
   await sqlRun("DELETE FROM mixtape_cover_quotes");
@@ -143,7 +147,14 @@ test("libSQL full recovery flow: paid failure -> refresh -> free retry -> draft 
   );
   if (claim.outcome !== "claimed") return;
   const jobId = claim.job.job_id;
-  const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };
+  const config = {
+    chainId: BASE_SEPOLIA_CHAIN_ID,
+    maxGeminiCalls: null,
+    leaseTtlMs: 200,
+    leaseRenewIntervalMs: 40,
+    geminiTimeoutMs: 2000,
+    draftTtlMs: 60_000
+  };
 
   const failed = await executeCoverJobGeneration({
     jobId, walletAddress: WALLET_A, config,
@@ -188,4 +199,148 @@ test("libSQL full recovery flow: paid failure -> refresh -> free retry -> draft 
   assert.equal(c2.ok && c2.result.alreadyCommitted, true);
   assert.equal((await sqlAll("SELECT * FROM paid_tx_receipts")).length, 1);
   assert.equal((await listRecoverableCoverJobs(WALLET_A, BASE_SEPOLIA_CHAIN_ID)).length, 0);
+});
+
+test("libSQL atomic pilot cap (maxPaidJobs=1) and atomic Gemini call budget cap", async () => {
+  const q1 = await createCoverQuote({
+    creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+  });
+  const q2 = await createCoverQuote({
+    creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+  });
+
+  const [r1, r2] = await Promise.all([
+    claimPaidCoverJob({
+      quote: q1, txHash: TX_1, logIndex: 0, blockNumber: 102, blockTimeSec: 1050,
+      prompt: "Pilot 1", title: "P1", maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 1
+    }),
+    claimPaidCoverJob({
+      quote: q2, txHash: TX_2, logIndex: 0, blockNumber: 102, blockTimeSec: 1050,
+      prompt: "Pilot 2", title: "P2", maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 1
+    })
+  ]);
+  assert.equal([r1, r2].filter((r) => r.outcome === "claimed").length, 1);
+  assert.equal(
+    [r1, r2].filter((r) => r.outcome === "conflict" && r.code === "PILOT_LIMIT_REACHED").length,
+    1
+  );
+
+  // Concurrent Gemini budget reservations with maxCalls=1 allow exactly 1 call.
+  const [b1, b2] = await Promise.all([
+    reserveGeminiCallBudget({
+      chainId: BASE_MAINNET_CHAIN_ID,
+      jobId: "job-1",
+      walletAddress: WALLET_A,
+      model: "imagen-4.0-generate-001",
+      maxCalls: 1
+    }),
+    reserveGeminiCallBudget({
+      chainId: BASE_MAINNET_CHAIN_ID,
+      jobId: "job-1",
+      walletAddress: WALLET_A,
+      model: "imagen-4.0-generate-001",
+      maxCalls: 1
+    })
+  ]);
+  assert.equal([b1, b2].filter((b) => b.allowed).length, 1);
+  assert.equal([b1, b2].filter((b) => !b.allowed).length, 1);
+  assert.equal((await sqlAll("SELECT * FROM mixtape_cover_provider_calls")).length, 1);
+});
+
+test("libSQL atomic pilot quote capacity reservation allows only one payable quote", async () => {
+  const [qr1, qr2] = await Promise.all([
+    reserveAndCreateCoverQuote({
+      creatorId: 1,
+      walletAddress: WALLET_A,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 1000
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 2,
+      walletAddress: WALLET_B,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 1000
+    })
+  ]);
+
+  assert.equal([qr1, qr2].filter((r) => r.outcome === "created").length, 1);
+  assert.equal(
+    [qr1, qr2].filter((r) => r.outcome === "blocked" && r.code === "PILOT_QUOTE_RESERVED").length,
+    1
+  );
+  assert.equal((await sqlAll("SELECT * FROM mixtape_cover_quotes")).length, 1);
+
+  // Even far past quote expiry, reservation stays locked until reconciled/manually cleared.
+  const expiredRetry = await reserveAndCreateCoverQuote({
+    creatorId: 2,
+    walletAddress: WALLET_B,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN,
+    treasuryAddress: TREASURY,
+    amountWei: "1000",
+    startBlock: 200,
+    createdAtSec: 999_999,
+    expiresAtSec: 1_000_299,
+    maxPaidJobs: 1,
+    maxGeminiCalls: 4,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600,
+    nowSec: 999_999
+  });
+  assert.equal(expiredRetry.outcome, "blocked");
+  if (expiredRetry.outcome === "blocked") {
+    assert.equal(expiredRetry.code, "PILOT_QUOTE_RESERVED");
+  }
+
+  const winningQuote = qr1.outcome === "created" ? qr1.quote : qr2.outcome === "created" ? qr2.quote : null;
+  assert.ok(winningQuote);
+  assert.equal(
+    await releaseCoverQuoteReservation({
+      quoteId: winningQuote.quote_id,
+      reason: "reconciled_unpaid_libsql"
+    }),
+    true
+  );
+
+  const afterClear = await reserveAndCreateCoverQuote({
+    creatorId: 2,
+    walletAddress: WALLET_B,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN,
+    treasuryAddress: TREASURY,
+    amountWei: "1000",
+    startBlock: 200,
+    createdAtSec: 999_999,
+    expiresAtSec: 1_000_299,
+    maxPaidJobs: 1,
+    maxGeminiCalls: 4,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600,
+    nowSec: 999_999
+  });
+  assert.equal(afterClear.outcome, "created");
 });

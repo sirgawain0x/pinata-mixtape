@@ -1,5 +1,6 @@
 import { getAddress, isAddress, zeroAddress, type Address } from "viem";
 import { base, baseSepolia } from "viem/chains";
+import { token as CANONICAL_CRTVAI_MAINNET_TOKEN } from "../crtvai";
 import type { CoverConfigResponse } from "./types";
 
 export const BASE_SEPOLIA_CHAIN_ID = baseSepolia.id; // 84532
@@ -14,6 +15,8 @@ export const COMMIT_LEASE_TTL_MS = 60_000;
 export const MAX_RETRIES = 3;
 export const MAX_UNCERTAIN_TIMEOUTS = 1;
 export const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_PILOT_MAX_PAID_JOBS = 1;
+export const DEFAULT_PILOT_MAX_GEMINI_CALLS = 4;
 
 export class CoverConfigError extends Error {
   readonly status: number;
@@ -32,6 +35,9 @@ export type ResolvedCoverChainConfig = {
   chainName: string;
   chain: typeof baseSepolia | typeof base;
   mainnetEnabled: boolean;
+  pilotMode: boolean;
+  maxPaidJobs: number | null;
+  maxGeminiCalls: number | null;
   tokenAddress: Address;
   tokenSymbol: string;
   tokenDecimals: number;
@@ -58,6 +64,11 @@ export type ResolvedCoverGroveConfig = {
   authToken?: string;
 };
 
+export type ParsedAllowedWallets = {
+  configured: boolean;
+  wallets: Set<string>;
+};
+
 function parsePositiveWei(raw: string | undefined): bigint | null {
   const trimmed = raw?.trim();
   if (!trimmed || !/^\d+$/.test(trimmed)) return null;
@@ -80,11 +91,24 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+export function isCoverEmergencyOffEnv(): boolean {
+  const raw = process.env.MIXTAPE_COVER_EMERGENCY_OFF?.trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
 export function isCoverFeatureEnabled(): boolean {
+  if (isCoverEmergencyOffEnv()) return false;
   return process.env.MIXTAPE_COVER_ENABLED?.trim().toLowerCase() === "true";
 }
 
 export function assertCoverFeatureEnabled(): void {
+  if (isCoverEmergencyOffEnv()) {
+    throw new CoverConfigError(
+      "Mixtape cover generation is temporarily paused.",
+      503,
+      "COVER_EMERGENCY_STOPPED"
+    );
+  }
   if (!isCoverFeatureEnabled()) {
     throw new CoverConfigError(
       "Mixtape cover generation is disabled.",
@@ -103,6 +127,144 @@ export function resolveActiveCoverChainId(): number {
   if (!raw) return BASE_SEPOLIA_CHAIN_ID;
   const parsed = Number(raw);
   return Number.isInteger(parsed) ? parsed : BASE_SEPOLIA_CHAIN_ID;
+}
+
+export function parseAllowedCoverWallets(): ParsedAllowedWallets {
+  const raw = process.env.MIXTAPE_COVER_ALLOWED_WALLETS?.trim() ?? "";
+  if (!raw) {
+    return { configured: false, wallets: new Set<string>() };
+  }
+  const entries = raw.split(",");
+  const wallets = new Set<string>();
+  for (const entry of entries) {
+    const candidate = entry.trim();
+    if (!candidate || !isAddress(candidate) || candidate.toLowerCase() === zeroAddress) {
+      throw new CoverConfigError(
+        "Invalid MIXTAPE_COVER_ALLOWED_WALLETS configuration.",
+        500,
+        "PILOT_CONFIG_INVALID"
+      );
+    }
+    wallets.add(getAddress(candidate).toLowerCase());
+  }
+  return { configured: wallets.size > 0, wallets };
+}
+
+export function isCoverPilotMode(targetChainId: number): boolean {
+  const raw = process.env.MIXTAPE_COVER_PILOT_MODE?.trim().toLowerCase();
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  if (targetChainId === BASE_MAINNET_CHAIN_ID) {
+    // Fail-closed: Base Mainnet defaults to private pilot mode unless explicitly opened.
+    return true;
+  }
+  return Boolean(process.env.MIXTAPE_COVER_ALLOWED_WALLETS?.trim());
+}
+
+export function isCoverWalletAllowed(
+  walletAddress: string | null | undefined,
+  targetChainId: number
+): boolean {
+  const { configured, wallets } = parseAllowedCoverWallets();
+  if (isCoverPilotMode(targetChainId) && !configured) {
+    return false;
+  }
+  if (!configured) {
+    return true;
+  }
+  if (!walletAddress || !isAddress(walletAddress)) {
+    return false;
+  }
+  return wallets.has(getAddress(walletAddress).toLowerCase());
+}
+
+export function assertCoverWalletAllowed(walletAddress: string, targetChainId: number): void {
+  const { configured, wallets } = parseAllowedCoverWallets();
+  if (isCoverPilotMode(targetChainId) && !configured) {
+    throw new CoverConfigError(
+      "Private cover pilot requires MIXTAPE_COVER_ALLOWED_WALLETS.",
+      503,
+      "PILOT_CONFIG_INCOMPLETE"
+    );
+  }
+  if (configured) {
+    const normalized = isAddress(walletAddress) ? getAddress(walletAddress).toLowerCase() : "";
+    if (!normalized || !wallets.has(normalized)) {
+      throw new CoverConfigError(
+        "Mixtape cover generation is currently limited to invited pilot wallets.",
+        403,
+        "COVER_PILOT_RESTRICTED"
+      );
+    }
+  }
+}
+
+export function resolveMaxPaidJobs(targetChainId: number): number | null {
+  const pilotMode = isCoverPilotMode(targetChainId);
+  const raw = process.env.MIXTAPE_COVER_MAX_PAID_JOBS?.trim().toLowerCase();
+  if (!raw) {
+    return pilotMode ? DEFAULT_PILOT_MAX_PAID_JOBS : null;
+  }
+  if (raw === "unlimited" || raw === "0") {
+    if (pilotMode) {
+      throw new CoverConfigError(
+        "Invalid MIXTAPE_COVER_MAX_PAID_JOBS configuration.",
+        500,
+        "PILOT_CONFIG_INVALID"
+      );
+    }
+    return null;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new CoverConfigError(
+      "Invalid MIXTAPE_COVER_MAX_PAID_JOBS configuration.",
+      500,
+      "PILOT_CONFIG_INVALID"
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new CoverConfigError(
+      "Invalid MIXTAPE_COVER_MAX_PAID_JOBS configuration.",
+      500,
+      "PILOT_CONFIG_INVALID"
+    );
+  }
+  return value;
+}
+
+export function resolveMaxGeminiCalls(targetChainId: number): number | null {
+  const pilotMode = isCoverPilotMode(targetChainId);
+  const raw = process.env.MIXTAPE_COVER_MAX_GEMINI_CALLS?.trim().toLowerCase();
+  if (!raw) {
+    return pilotMode ? DEFAULT_PILOT_MAX_GEMINI_CALLS : null;
+  }
+  if (raw === "unlimited" || raw === "0") {
+    if (pilotMode) {
+      throw new CoverConfigError(
+        "Invalid MIXTAPE_COVER_MAX_GEMINI_CALLS configuration.",
+        500,
+        "PILOT_CONFIG_INVALID"
+      );
+    }
+    return null;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new CoverConfigError(
+      "Invalid MIXTAPE_COVER_MAX_GEMINI_CALLS configuration.",
+      500,
+      "PILOT_CONFIG_INVALID"
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new CoverConfigError(
+      "Invalid MIXTAPE_COVER_MAX_GEMINI_CALLS configuration.",
+      500,
+      "PILOT_CONFIG_INVALID"
+    );
+  }
+  return value;
 }
 
 function rpcUrlsForChain(targetChainId: number): string[] {
@@ -147,7 +309,9 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
       );
     }
     const tokenAddress = parseAddress(process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN);
-    const treasuryAddress = parseAddress(process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY);
+    const treasuryAddress = parseAddress(
+      process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY || process.env.MIXTAPE_CRTVAI_TREASURY
+    );
     const generatePriceWei = parsePositiveWei(process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI);
     if (!tokenAddress || !treasuryAddress || !generatePriceWei) {
       throw new CoverConfigError(
@@ -156,9 +320,27 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
         "MAINNET_CONFIG_INCOMPLETE"
       );
     }
+    if (tokenAddress.toLowerCase() !== CANONICAL_CRTVAI_MAINNET_TOKEN.toLowerCase()) {
+      throw new CoverConfigError(
+        "Base Mainnet cover token must match the canonical CRTVAI token contract.",
+        500,
+        "INVALID_PAYMENT_CONFIG"
+      );
+    }
     if (tokenAddress.toLowerCase() === treasuryAddress.toLowerCase()) {
       throw new CoverConfigError("Invalid payment configuration.", 500, "INVALID_PAYMENT_CONFIG");
     }
+    const pilotMode = isCoverPilotMode(BASE_MAINNET_CHAIN_ID);
+    const allowlist = parseAllowedCoverWallets();
+    if (pilotMode && !allowlist.configured) {
+      throw new CoverConfigError(
+        "Private cover pilot requires MIXTAPE_COVER_ALLOWED_WALLETS.",
+        503,
+        "PILOT_CONFIG_INCOMPLETE"
+      );
+    }
+    const maxPaidJobs = resolveMaxPaidJobs(BASE_MAINNET_CHAIN_ID);
+    const maxGeminiCalls = resolveMaxGeminiCalls(BASE_MAINNET_CHAIN_ID);
     // Validate storage isolation eagerly when mainnet is enabled.
     resolveCoverGroveConfig(BASE_MAINNET_CHAIN_ID);
     return {
@@ -166,6 +348,9 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
       chainName: "Base",
       chain: base,
       mainnetEnabled: true,
+      pilotMode,
+      maxPaidJobs,
+      maxGeminiCalls,
       tokenAddress,
       tokenSymbol: "CRTVAI",
       tokenDecimals,
@@ -200,12 +385,26 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
     if (tokenAddress.toLowerCase() === treasuryAddress.toLowerCase()) {
       throw new CoverConfigError("Invalid payment configuration.", 500, "INVALID_PAYMENT_CONFIG");
     }
+    const pilotMode = isCoverPilotMode(BASE_SEPOLIA_CHAIN_ID);
+    const allowlist = parseAllowedCoverWallets();
+    if (pilotMode && !allowlist.configured) {
+      throw new CoverConfigError(
+        "Private cover pilot requires MIXTAPE_COVER_ALLOWED_WALLETS.",
+        503,
+        "PILOT_CONFIG_INCOMPLETE"
+      );
+    }
+    const maxPaidJobs = resolveMaxPaidJobs(BASE_SEPOLIA_CHAIN_ID);
+    const maxGeminiCalls = resolveMaxGeminiCalls(BASE_SEPOLIA_CHAIN_ID);
     resolveCoverGroveConfig(BASE_SEPOLIA_CHAIN_ID);
     return {
       chainId: BASE_SEPOLIA_CHAIN_ID,
       chainName: "Base Sepolia",
       chain: baseSepolia,
       mainnetEnabled,
+      pilotMode,
+      maxPaidJobs,
+      maxGeminiCalls,
       tokenAddress,
       tokenSymbol: "CRTVAI",
       tokenDecimals,
@@ -301,18 +500,26 @@ export function resolveCoverGroveConfig(targetChainId: number): ResolvedCoverGro
   throw new CoverConfigError("Unsupported chainId for Grove storage.", 400, "UNSUPPORTED_CHAIN");
 }
 
-export function getPublicCoverConfig(): CoverConfigResponse {
+export function getPublicCoverConfig(options?: {
+  walletAddress?: string | null;
+  emergencyOffInDb?: boolean;
+  usage?: { paidJobsCount: number; geminiCallsCount: number };
+}): CoverConfigResponse {
   const targetChainId = resolveActiveCoverChainId();
   const mainnetEnabled = isCoverMainnetEnabled();
   const tokenDecimals = parsePositiveInt(process.env.MIXTAPE_COVER_CRTVAI_DECIMALS, 18);
   const minConfirmations = parsePositiveInt(process.env.MIXTAPE_COVER_MIN_CONFIRMATIONS, 1);
+  const chainName = targetChainId === BASE_MAINNET_CHAIN_ID ? "Base" : "Base Sepolia";
 
-  if (!isCoverFeatureEnabled()) {
+  if (!isCoverFeatureEnabled() || options?.emergencyOffInDb) {
     return {
       enabled: false,
-      reason: "Mixtape cover generation is currently disabled.",
+      reason:
+        isCoverEmergencyOffEnv() || options?.emergencyOffInDb
+          ? "Mixtape cover generation is temporarily paused."
+          : "Mixtape cover generation is currently disabled.",
       chainId: targetChainId,
-      chainName: targetChainId === BASE_MAINNET_CHAIN_ID ? "Base" : "Base Sepolia",
+      chainName,
       mainnetEnabled: false,
       tokenAddress: null,
       tokenSymbol: "CRTVAI",
@@ -325,11 +532,43 @@ export function getPublicCoverConfig(): CoverConfigResponse {
   }
 
   try {
+    const pilotMode = isCoverPilotMode(targetChainId);
+    const allowlist = parseAllowedCoverWallets();
+    if (
+      (pilotMode || allowlist.configured) &&
+      !isCoverWalletAllowed(options?.walletAddress, targetChainId)
+    ) {
+      return {
+        enabled: false,
+        reason: "Mixtape cover generation is currently in private pilot.",
+        chainId: targetChainId,
+        chainName,
+        mainnetEnabled: false,
+        tokenAddress: null,
+        tokenSymbol: "CRTVAI",
+        tokenDecimals,
+        treasuryAddress: null,
+        generatePriceWei: null,
+        quoteTtlSeconds: QUOTE_TTL_SEC,
+        minConfirmations,
+        pilotMode: true
+      };
+    }
+
     const resolved = assertChainAllowed(targetChainId);
     const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const paidJobsUsed = options?.usage?.paidJobsCount;
+    const geminiCallsUsed = options?.usage?.geminiCallsCount;
+    const remainingPaidJobs =
+      resolved.maxPaidJobs != null && typeof paidJobsUsed === "number"
+        ? Math.max(0, resolved.maxPaidJobs - paidJobsUsed)
+        : resolved.maxPaidJobs;
+
     return {
       enabled: hasGeminiKey,
-      ...(hasGeminiKey ? {} : { reason: "Cover generator service is not configured (GEMINI_API_KEY)." }),
+      ...(hasGeminiKey
+        ? {}
+        : { reason: "Cover generator service is not configured (GEMINI_API_KEY)." }),
       chainId: resolved.chainId,
       chainName: resolved.chainName,
       mainnetEnabled: resolved.mainnetEnabled,
@@ -339,7 +578,13 @@ export function getPublicCoverConfig(): CoverConfigResponse {
       treasuryAddress: resolved.treasuryAddress,
       generatePriceWei: String(resolved.generatePriceWei),
       quoteTtlSeconds: resolved.quoteTtlSeconds,
-      minConfirmations: resolved.minConfirmations
+      minConfirmations: resolved.minConfirmations,
+      pilotMode: resolved.pilotMode,
+      pilotMaxPaidJobs: resolved.maxPaidJobs,
+      ...(typeof paidJobsUsed === "number" ? { pilotPaidJobsUsed: paidJobsUsed } : {}),
+      pilotRemainingPaidJobs: remainingPaidJobs,
+      pilotMaxGeminiCalls: resolved.maxGeminiCalls,
+      ...(typeof geminiCallsUsed === "number" ? { pilotGeminiCallsUsed: geminiCallsUsed } : {})
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Cover generation is unavailable.";
@@ -347,7 +592,7 @@ export function getPublicCoverConfig(): CoverConfigResponse {
       enabled: false,
       reason: message,
       chainId: targetChainId,
-      chainName: targetChainId === BASE_MAINNET_CHAIN_ID ? "Base" : "Base Sepolia",
+      chainName,
       mainnetEnabled,
       tokenAddress: null,
       tokenSymbol: "CRTVAI",
