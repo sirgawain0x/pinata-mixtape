@@ -1,0 +1,992 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, afterEach, before, test } from "node:test";
+import { encodeAbiParameters, encodeEventTopics, erc20Abi, type Hex, type TransactionReceipt } from "viem";
+import { getSqliteDatabase } from "../lib/db";
+import {
+  BASE_MAINNET_CHAIN_ID,
+  BASE_SEPOLIA_CHAIN_ID,
+  CoverConfigError,
+  assertChainAllowed,
+  getPublicCoverConfig,
+  resolveCoverGroveConfig
+} from "../lib/mixtape-cover/config";
+import {
+  CoverPendingPaymentError,
+  CoverStorageUnavailableError,
+  classifyGenerateResponse,
+  mergeRecoverablePendingPayment,
+  pendingCoverStorageKey,
+  readPendingCoverPayment,
+  selectMatchingWalletForQuote,
+  submitOrResumeSmartWalletCoverPayment,
+  writeVerifiedPendingCoverPayment,
+  type SmartWalletCallsClient
+} from "../lib/mixtape-cover/client-flow";
+import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
+import { findMatchingCoverTransferLog, type VerifiableCoverQuote } from "../lib/mixtape-cover/crtvai-verifier";
+import {
+  acquireCoverJobLease,
+  claimPaidCoverJob,
+  completeCoverJobWithDraft,
+  createCoverQuote,
+  getCoverDraftForWallet,
+  listPendingSubmittedQuotes,
+  listRecoverableCoverJobs,
+  recordQuoteSubmittedTx
+} from "../lib/mixtape-cover/db";
+import { CoverProviderError } from "../lib/mixtape-cover/gemini";
+import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
+import { executeCoverJobGeneration } from "../lib/mixtape-cover/runner";
+import { createMix, updateMix } from "../lib/mixtapes";
+import { claimPlaylistOrderReceipt } from "../lib/playlist-checkout";
+import { sqlAll, sqlRun } from "../lib/sql-bridge";
+
+const TOKEN = "0x1111111111111111111111111111111111111111" as const;
+const TREASURY = "0x2222222222222222222222222222222222222222" as const;
+const WALLET_A = "0x3333333333333333333333333333333333333333" as const;
+const WALLET_B = "0x4444444444444444444444444444444444444444" as const;
+const OTHER_TOKEN = "0x5555555555555555555555555555555555555555" as const;
+const BLOCK_HASH = `0x${"b".repeat(64)}` as Hex;
+const TX_1 = `0x${"1".repeat(64)}` as Hex;
+const TX_2 = `0x${"2".repeat(64)}` as Hex;
+const TX_3 = `0x${"3".repeat(64)}` as Hex;
+const TX_4 = `0x${"4".repeat(64)}` as Hex;
+const TX_5 = `0x${"5".repeat(64)}` as Hex;
+
+const savedEnv = { ...process.env };
+delete savedEnv.TURSO_DATABASE_URL;
+delete savedEnv.TURSO_AUTH_TOKEN;
+delete savedEnv.VERCEL;
+
+afterEach(() => {
+  process.env = { ...savedEnv };
+});
+
+function makeTransferReceipt(params: {
+  token?: string;
+  from?: string;
+  to?: string;
+  value?: bigint;
+  blockNumber?: bigint;
+  blockHash?: Hex;
+  status?: "success" | "reverted";
+  logIndex?: number;
+}): Pick<TransactionReceipt, "logs" | "status" | "blockNumber" | "blockHash"> {
+  const log = {
+    address: params.token ?? TOKEN,
+    logIndex: params.logIndex ?? 0,
+    topics: encodeEventTopics({
+      abi: erc20Abi,
+      eventName: "Transfer",
+      args: {
+        from: (params.from ?? WALLET_A) as `0x${string}`,
+        to: (params.to ?? TREASURY) as `0x${string}`
+      }
+    }),
+    data: encodeAbiParameters([{ type: "uint256" }], [params.value ?? BigInt(1000)])
+  } as unknown as TransactionReceipt["logs"][number];
+
+  return {
+    status: params.status ?? "success",
+    blockNumber: params.blockNumber ?? BigInt(101),
+    blockHash: params.blockHash ?? BLOCK_HASH,
+    logs: [log]
+  };
+}
+
+let sharedTempDir = "";
+const initialCwd = process.cwd();
+
+before(async () => {
+  delete process.env.TURSO_DATABASE_URL;
+  delete process.env.TURSO_AUTH_TOKEN;
+  delete process.env.VERCEL;
+  sharedTempDir = await mkdtemp(path.join(tmpdir(), "mixtape-cover-"));
+  process.chdir(sharedTempDir);
+  await sqlRun(
+    "INSERT OR IGNORE INTO creators (id, wallet_address) VALUES (1, ?), (2, ?)",
+    [WALLET_A.toLowerCase(), WALLET_B.toLowerCase()]
+  );
+});
+
+after(async () => {
+  getSqliteDatabase().close();
+  process.chdir(initialCwd);
+  if (sharedTempDir) {
+    await rm(sharedTempDir, { recursive: true, force: true });
+  }
+});
+
+async function withIsolatedDb(fn: () => Promise<void>): Promise<void> {
+  await sqlRun("DELETE FROM mixtape_cover_drafts");
+  await sqlRun("DELETE FROM mixtape_cover_jobs");
+  await sqlRun("DELETE FROM mixtape_cover_quotes");
+  await sqlRun("DELETE FROM paid_tx_receipts");
+  await sqlRun("DELETE FROM playlist_ai_orders");
+  await sqlRun("DELETE FROM mix_songs");
+  await sqlRun("DELETE FROM mixes");
+  await sqlRun(
+    "INSERT OR IGNORE INTO creators (id, wallet_address) VALUES (1, ?), (2, ?)",
+    [WALLET_A.toLowerCase(), WALLET_B.toLowerCase()]
+  );
+  await fn();
+}
+
+test("cover generation is default-off, Base Sepolia is enabled when opted in, Mainnet stays hard-disabled, and Grove credentials stay isolated", () => {
+  process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_TOKEN = TOKEN;
+  process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_TREASURY = TREASURY;
+  process.env.MIXTAPE_COVER_CRTVAI_SEPOLIA_PRICE_WEI = "1000000000000000000";
+  process.env.GEMINI_API_KEY = "test-key";
+  delete process.env.MIXTAPE_COVER_ENABLED;
+  delete process.env.MIXTAPE_COVER_MAINNET_ENABLED;
+  delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_API_URL;
+  delete process.env.MIXTAPE_COVER_MAINNET_GROVE_API_URL;
+  delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_AUTH_TOKEN;
+  delete process.env.MIXTAPE_COVER_MAINNET_GROVE_AUTH_TOKEN;
+  delete process.env.MIXTAPE_COVER_SEPOLIA_GROVE_CHAIN_ID;
+
+  // Default-off kill switch blocks everything before chain checks.
+  assert.equal(getPublicCoverConfig().enabled, false);
+  assert.throws(
+    () => assertChainAllowed(BASE_SEPOLIA_CHAIN_ID),
+    (err: unknown) =>
+      err instanceof CoverConfigError && err.status === 503 && err.code === "COVER_FEATURE_DISABLED"
+  );
+  process.env.MIXTAPE_COVER_ENABLED = "false";
+  assert.equal(getPublicCoverConfig().enabled, false);
+
+  // Opting in enables Base Sepolia only; Base Mainnet remains hard-disabled.
+  process.env.MIXTAPE_COVER_ENABLED = "true";
+  const publicCfg = getPublicCoverConfig();
+  assert.equal(publicCfg.enabled, true);
+  assert.equal(publicCfg.chainId, BASE_SEPOLIA_CHAIN_ID);
+  assert.equal(publicCfg.mainnetEnabled, false);
+
+  const sepolia = assertChainAllowed(BASE_SEPOLIA_CHAIN_ID);
+  assert.equal(sepolia.chainId, BASE_SEPOLIA_CHAIN_ID);
+  assert.equal(sepolia.mainnetEnabled, false);
+
+  assert.throws(
+    () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+    (err: unknown) =>
+      err instanceof CoverConfigError && err.status === 403 && err.code === "MAINNET_DISABLED"
+  );
+
+  process.env.MIXTAPE_COVER_SEPOLIA_GROVE_AUTH_TOKEN = "shared-secret";
+  process.env.MIXTAPE_COVER_MAINNET_GROVE_AUTH_TOKEN = "shared-secret";
+  assert.throws(
+    () => resolveCoverGroveConfig(BASE_SEPOLIA_CHAIN_ID),
+    (err: unknown) =>
+      err instanceof CoverConfigError && err.code === "STORAGE_CONFIG_ISOLATION_ERROR"
+  );
+
+  process.env.MIXTAPE_COVER_SEPOLIA_GROVE_AUTH_TOKEN = "sepolia-token";
+  process.env.MIXTAPE_COVER_MAINNET_GROVE_AUTH_TOKEN = "mainnet-token";
+  process.env.MIXTAPE_COVER_SEPOLIA_GROVE_CHAIN_ID = String(BASE_MAINNET_CHAIN_ID);
+  assert.throws(
+    () => resolveCoverGroveConfig(BASE_SEPOLIA_CHAIN_ID),
+    (err: unknown) =>
+      err instanceof CoverConfigError && err.code === "STORAGE_CONFIG_ISOLATION_ERROR"
+  );
+
+  const coverLibDir = path.join(initialCwd, "lib", "mixtape-cover");
+  for (const file of fs.readdirSync(coverLibDir)) {
+    const content = fs.readFileSync(path.join(coverLibDir, file), "utf8");
+    assert.equal(content.includes("PINATA_JWT"), false, `${file} must not reference PINATA_JWT`);
+    assert.equal(
+      content.includes("uploads.pinata.cloud"),
+      false,
+      `${file} must not reference uploads.pinata.cloud`
+    );
+  }
+});
+
+test("CRTVAI verifier enforces exact match, rejects old transfers, and allows late confirmations", () => {
+  const quote: VerifiableCoverQuote = {
+    quote_id: "q-1",
+    wallet_address: WALLET_A.toLowerCase(),
+    chain_id: BASE_SEPOLIA_CHAIN_ID,
+    token_address: TOKEN.toLowerCase(),
+    treasury_address: TREASURY.toLowerCase(),
+    action: "generate",
+    amount_wei: "1000",
+    start_block: 100,
+    created_at_sec: 1000,
+    expires_at_sec: 1300,
+    submitted_tx_hash: null,
+    submitted_at_sec: null
+  };
+
+  const valid = findMatchingCoverTransferLog({
+    quote,
+    txHash: TX_1,
+    receipt: makeTransferReceipt({ value: BigInt(1000), blockNumber: BigInt(105), logIndex: 3 }),
+    blockHash: BLOCK_HASH,
+    blockTimestampSec: 1100,
+    confirmations: 2,
+    minConfirmations: 1,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) assert.equal(valid.logIndex, 3);
+
+  const oldBlock = findMatchingCoverTransferLog({
+    quote, txHash: TX_1, receipt: makeTransferReceipt({ blockNumber: BigInt(100) }),
+    blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 2, minConfirmations: 1,
+    confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(oldBlock.ok, false);
+  if (!oldBlock.ok) assert.equal(oldBlock.code, "TX_PREDATES_QUOTE");
+
+  const oldTimestamp = findMatchingCoverTransferLog({
+    quote, txHash: TX_1, receipt: makeTransferReceipt({ blockNumber: BigInt(105) }),
+    blockHash: BLOCK_HASH, blockTimestampSec: 999, confirmations: 2, minConfirmations: 1,
+    confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(oldTimestamp.ok, false);
+  if (!oldTimestamp.ok) assert.equal(oldTimestamp.code, "TX_PREDATES_QUOTE");
+
+  const lateWithinGrace = findMatchingCoverTransferLog({
+    quote, txHash: TX_1, receipt: makeTransferReceipt({ blockNumber: BigInt(110) }),
+    blockHash: BLOCK_HASH, blockTimestampSec: 1800, confirmations: 1, minConfirmations: 1,
+    confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(lateWithinGrace.ok, true);
+
+  const tooLateUnregistered = findMatchingCoverTransferLog({
+    quote, txHash: TX_1, receipt: makeTransferReceipt({ blockNumber: BigInt(110) }),
+    blockHash: BLOCK_HASH, blockTimestampSec: 2500, confirmations: 1, minConfirmations: 1,
+    confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(tooLateUnregistered.ok, false);
+  if (!tooLateUnregistered.ok) assert.equal(tooLateUnregistered.code, "PAYMENT_EXPIRED");
+
+  const lateRegistered = findMatchingCoverTransferLog({
+    quote: { ...quote, submitted_tx_hash: TX_1.toLowerCase(), submitted_at_sec: 1290 },
+    txHash: TX_1, receipt: makeTransferReceipt({ blockNumber: BigInt(110) }),
+    blockHash: BLOCK_HASH, blockTimestampSec: 2500, confirmations: 1, minConfirmations: 1,
+    confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+  });
+  assert.equal(lateRegistered.ok, true);
+
+  const rejects: Array<Parameters<typeof findMatchingCoverTransferLog>[0]> = [
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ value: BigInt(999) }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ value: BigInt(1001) }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ token: OTHER_TOKEN }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ from: WALLET_B }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ to: WALLET_B }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({ status: "reverted" }), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 1, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 },
+    { quote, txHash: TX_1, receipt: makeTransferReceipt({}), blockHash: BLOCK_HASH, blockTimestampSec: 1100, confirmations: 0, minConfirmations: 1, confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600 }
+  ];
+  for (const args of rejects) {
+    assert.equal(findMatchingCoverTransferLog(args).ok, false);
+  }
+});
+
+test("SQLite concurrent cross-quote and cross-feature replay prevention allows exactly one claim", async () => {
+  await withIsolatedDb(async () => {
+    const q1 = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    const q2 = await createCoverQuote({
+      creatorId: 2, walletAddress: WALLET_B, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+
+    // Race two cover quotes for the exact same (chainId, txHash, logIndex).
+    const [r1, r2] = await Promise.all([
+      claimPaidCoverJob({ quote: q1, txHash: TX_1, logIndex: 0, blockNumber: 102, blockTimeSec: 1050, prompt: "A", title: "A", maxRetries: 3, maxUncertainTimeouts: 1 }),
+      claimPaidCoverJob({ quote: q2, txHash: TX_1, logIndex: 0, blockNumber: 102, blockTimeSec: 1050, prompt: "B", title: "B", maxRetries: 3, maxUncertainTimeouts: 1 })
+    ]);
+    assert.equal([r1, r2].filter((r) => r.outcome === "claimed").length, 1);
+    assert.equal([r1, r2].filter((r) => r.outcome === "conflict" && r.code === "TX_ALREADY_USED").length, 1);
+
+    // Bidirectional race: mixtape_cover vs playlist_ai for the exact same (chainId, txHash, logIndex).
+    const q3 = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    await sqlRun(
+      `INSERT INTO playlist_ai_orders (id, creator_id, treasury, amount, start_block, expires)
+       VALUES ('ord-race', 1, ?, '1000', 100, 1300)`,
+      [TREASURY.toLowerCase()]
+    );
+
+    const [coverRace, playlistRace] = await Promise.all([
+      claimPaidCoverJob({ quote: q3, txHash: TX_4, logIndex: 5, blockNumber: 105, blockTimeSec: 1100, prompt: "Cover", title: "C", maxRetries: 3, maxUncertainTimeouts: 1 }),
+      claimPlaylistOrderReceipt({
+        orderId: "ord-race", chainId: BASE_SEPOLIA_CHAIN_ID, txHash: TX_4, logIndex: 5,
+        walletAddress: WALLET_A, tokenAddress: TOKEN, amountWei: "1000",
+        blockNumber: 105, blockTimeSec: 1100
+      })
+    ]);
+
+    const coverWon = coverRace.outcome === "claimed";
+    assert.equal(coverWon !== playlistRace, true, "exactly one feature must win the receipt claim");
+
+    const ledgerRows = await sqlAll<{ feature: string }>(
+      "SELECT feature FROM paid_tx_receipts WHERE chain_id = ? AND tx_hash = ? AND log_index = 5",
+      [BASE_SEPOLIA_CHAIN_ID, TX_4.toLowerCase()]
+    );
+    assert.equal(ledgerRows.length, 1);
+  });
+});
+
+test("full Sepolia payment -> refresh -> free retry -> refresh -> idempotent Grove commit (no second charge)", async () => {
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    const submitted = await recordQuoteSubmittedTx({
+      quoteId: q.quote_id, walletAddress: WALLET_A, txHash: TX_5, nowSec: 1295
+    });
+    assert.equal(submitted.recorded, true);
+    assert.ok(submitted.quote);
+
+    // Confirm AFTER quote expiry (within extended submitted grace window).
+    const verification = findMatchingCoverTransferLog({
+      quote: submitted.quote, txHash: TX_5,
+      receipt: makeTransferReceipt({ value: BigInt(1000), blockNumber: BigInt(112), logIndex: 2 }),
+      blockHash: BLOCK_HASH, blockTimestampSec: 2100,
+      confirmations: 2, minConfirmations: 1,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600
+    });
+    assert.equal(verification.ok, true);
+    if (!verification.ok) return;
+
+    const claim = await claimPaidCoverJob({
+      quote: submitted.quote, txHash: verification.txHash, logIndex: verification.logIndex,
+      blockNumber: verification.blockNumber, blockTimeSec: verification.blockTimestampSec,
+      prompt: "Golden hour vinyl sleeve", title: "Sunset Side A",
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    const jobId = claim.job.job_id;
+    const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };
+
+    // First attempt fails with a deterministic provider error (retryable).
+    const firstTry = await executeCoverJobGeneration({
+      jobId, walletAddress: WALLET_A, config,
+      deps: { generateImpl: async () => { throw new CoverProviderError("Temp 503", "PROVIDER_ERROR", false); } }
+    });
+    assert.equal(firstTry.ok, false);
+    assert.equal(firstTry.retryable, true);
+
+    // Simulated refresh #1: job is recoverable for free retry.
+    const afterRefresh1 = await listRecoverableCoverJobs(WALLET_A, BASE_SEPOLIA_CHAIN_ID);
+    assert.equal(afterRefresh1.length, 1);
+    assert.equal(afterRefresh1[0]!.job_id, jobId);
+    assert.equal(afterRefresh1[0]!.status, "failed_retryable");
+
+    // Free retry succeeds with ZERO new charge.
+    const imgBytes = Buffer.from("sepolia-final-cover-bytes");
+    const imgBase64 = imgBytes.toString("base64");
+    const secondTry = await executeCoverJobGeneration({
+      jobId, walletAddress: WALLET_A, config,
+      deps: { generateImpl: async () => ({ base64: imgBase64, mimeType: "image/jpeg" }) }
+    });
+    assert.equal(secondTry.ok, true);
+
+    // Simulated refresh #2: succeeded-uncommitted job still recovered with exact image bytes.
+    const afterRefresh2 = await listRecoverableCoverJobs(WALLET_A, BASE_SEPOLIA_CHAIN_ID);
+    assert.equal(afterRefresh2.length, 1);
+    assert.equal(afterRefresh2[0]!.status, "succeeded");
+    assert.equal(afterRefresh2[0]!.commit_status, "none");
+    const recoveredDraft = await getCoverDraftForWallet(jobId, WALLET_A);
+    assert.equal(recoveredDraft?.image_base64, imgBase64);
+
+    // Idempotent Grove commit (called twice, uploaded once).
+    let uploads = 0;
+    const commit1 = await commitCoverJobToGrove({
+      jobId, walletAddress: WALLET_A,
+      uploaderOverride: async ({ groveConfig }) => {
+        assert.equal(groveConfig.environment, "sepolia");
+        uploads++;
+        return { uri: "lens://sepolia-cover-1", storageKey: "sepolia-cover-1", url: "https://api.grove.storage/sepolia-cover-1" };
+      }
+    });
+    const commit2 = await commitCoverJobToGrove({
+      jobId, walletAddress: WALLET_A,
+      uploaderOverride: async () => { uploads++; throw new Error("must not upload twice"); }
+    });
+    assert.equal(uploads, 1);
+    assert.equal(commit1.ok && !commit1.result.alreadyCommitted, true);
+    assert.equal(commit2.ok && commit2.result.alreadyCommitted, true);
+
+    // Exactly one payment receipt and one job row recorded throughout.
+    const receipts = await sqlAll("SELECT * FROM paid_tx_receipts");
+    const jobs = await sqlAll("SELECT * FROM mixtape_cover_jobs");
+    assert.equal(receipts.length, 1);
+    assert.equal(jobs.length, 1);
+    assert.equal((await listRecoverableCoverJobs(WALLET_A, BASE_SEPOLIA_CHAIN_ID)).length, 0);
+  });
+});
+
+test("renewing leases, fencing tokens, and uncertain timeout cap", async () => {
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    const claim = await claimPaidCoverJob({
+      quote: q, txHash: TX_1, logIndex: 0, blockNumber: 105, blockTimeSec: 1100,
+      prompt: "Midnight Tokyo cassette", title: "Shibuya Tape",
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    const jobId = claim.job.job_id;
+    const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };
+
+    let providerCalls = 0;
+    const imgBase64 = Buffer.from("fake-jpeg").toString("base64");
+    const [run1, run2] = await Promise.all([
+      executeCoverJobGeneration({
+        jobId, walletAddress: WALLET_A, config,
+        deps: {
+          generateImpl: async () => {
+            providerCalls++;
+            await new Promise((resolve) => setTimeout(resolve, 260));
+            return { base64: imgBase64, mimeType: "image/jpeg" };
+          }
+        }
+      }),
+      executeCoverJobGeneration({
+        jobId, walletAddress: WALLET_A, config,
+        deps: { generateImpl: async () => { providerCalls++; return { base64: imgBase64, mimeType: "image/jpeg" }; } }
+      })
+    ]);
+    assert.equal(providerCalls, 1);
+    assert.deepEqual([run1.status, run2.status].sort(), [200, 409]);
+
+    // Stale worker fencing.
+    const qFence = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 200, createdAtSec: 2000, expiresAtSec: 2300
+    });
+    const claimFence = await claimPaidCoverJob({
+      quote: qFence, txHash: TX_2, logIndex: 0, blockNumber: 205, blockTimeSec: 2050,
+      prompt: "Fence test", title: "Fence", maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claimFence.outcome, "claimed");
+    if (claimFence.outcome !== "claimed") return;
+    const w1 = await acquireCoverJobLease({ jobId: claimFence.job.job_id, walletAddress: WALLET_A, leaseOwner: "w1", leaseTtlMs: 100, nowMs: 1000 });
+    const w2 = await acquireCoverJobLease({ jobId: claimFence.job.job_id, walletAddress: WALLET_A, leaseOwner: "w2", leaseTtlMs: 1000, nowMs: 1200 });
+    assert.equal(w1.acquired && w2.acquired, true);
+    if (!w1.acquired || !w2.acquired) return;
+    const staleWrite = await completeCoverJobWithDraft({
+      jobId: claimFence.job.job_id, fencingToken: w1.job.lease_fencing_token,
+      mimeType: "image/jpeg", imageBase64: Buffer.from("stale").toString("base64"),
+      sha256: "stale", draftExpiresAt: 9999, nowMs: 1300
+    });
+    assert.equal(staleWrite.saved, false);
+    const freshBytes = Buffer.from("fresh");
+    const freshWrite = await completeCoverJobWithDraft({
+      jobId: claimFence.job.job_id, fencingToken: w2.job.lease_fencing_token,
+      mimeType: "image/jpeg", imageBase64: freshBytes.toString("base64"),
+      sha256: createHash("sha256").update(freshBytes).digest("hex"),
+      draftExpiresAt: 9999, nowMs: 1350
+    });
+    assert.equal(freshWrite.saved, true);
+
+    // Uncertain timeout cap.
+    const qTimeout = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 300, createdAtSec: 3000, expiresAtSec: 3300
+    });
+    const claimTimeout = await claimPaidCoverJob({
+      quote: qTimeout, txHash: TX_3, logIndex: 0, blockNumber: 305, blockTimeSec: 3050,
+      prompt: "Timeout test", title: "Timeout", maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claimTimeout.outcome, "claimed");
+    if (claimTimeout.outcome !== "claimed") return;
+    const timeoutRun = await executeCoverJobGeneration({
+      jobId: claimTimeout.job.job_id, walletAddress: WALLET_A, config,
+      deps: { generateImpl: async () => { throw new CoverProviderError("Timed out", "PROVIDER_TIMEOUT", true); } }
+    });
+    assert.equal(timeoutRun.ok, false);
+    assert.equal(timeoutRun.retryable, false);
+    assert.equal(timeoutRun.job?.status, "failed_exhausted");
+    const blockedRetry = await executeCoverJobGeneration({
+      jobId: claimTimeout.job.job_id, walletAddress: WALLET_A, config,
+      deps: { generateImpl: async () => { throw new Error("Must not call Gemini"); } }
+    });
+    assert.equal(blockedRetry.ok, false);
+    if (!blockedRetry.ok) {
+      assert.equal(blockedRetry.code, "PROVIDER_TIMEOUT_CAP");
+    }
+  });
+});
+
+test("mix cover URLs allow only lens:// and approved Lens Grove storage origins", async () => {
+  assert.equal(normalizeMixCoverUrl("lens://cover-abc-123"), "lens://cover-abc-123");
+  assert.equal(
+    normalizeMixCoverUrl("https://api.grove.storage/cover-xyz"),
+    "https://api.grove.storage/cover-xyz"
+  );
+  assert.equal(
+    resolveMixCoverDisplayUrl("lens://cover-abc-123"),
+    "https://api.grove.storage/cover-abc-123"
+  );
+  assert.equal(resolveMixCoverDisplayUrl("https://evil.example/cover.png"), null);
+
+  for (const rejected of [
+    "https://evil.example/cover.png",
+    "http://api.grove.storage/cover.png",
+    "https://user:pass@api.grove.storage/cover.png",
+    "lens://../etc/passwd",
+    "javascript:alert(1)",
+    "data:image/png;base64,AAAA"
+  ]) {
+    assert.throws(() => normalizeMixCoverUrl(rejected), `should reject ${rejected}`);
+  }
+
+  await withIsolatedDb(async () => {
+    const mix = await createMix({
+      title: "Cover Test Mix",
+      coverUrl: "lens://cover-abc",
+      isPublic: false,
+      creatorId: 1
+    });
+    assert.equal(mix.coverUrl, "lens://cover-abc");
+
+    const updated = await updateMix(mix.id, { coverUrl: "https://api.grove.storage/cover-xyz" });
+    assert.equal(updated?.coverUrl, "https://api.grove.storage/cover-xyz");
+
+    await assert.rejects(
+      createMix({
+        title: "Arbitrary HTTPS Cover Mix",
+        coverUrl: "https://evil.example/cover.png",
+        isPublic: false,
+        creatorId: 1
+      })
+    );
+  });
+});
+
+test("payment-flow regressions: exact wallet matching, HTTP 202 classification, and refresh recovery before /generate", async () => {
+  // 1. Wrong wallet: never falls back to a different connected wallet.
+  assert.equal(
+    selectMatchingWalletForQuote([{ address: WALLET_B }], WALLET_A),
+    null
+  );
+  assert.equal(
+    selectMatchingWalletForQuote([{ address: WALLET_B }, { address: WALLET_A.toLowerCase() }], WALLET_A)?.address,
+    WALLET_A.toLowerCase()
+  );
+
+  // 2. HTTP 202 pending confirmation MUST NOT be classified as succeeded or clear pending state.
+  const pendingOutcome = classifyGenerateResponse(202, {
+    error: "Waiting for confirmations (0/1).",
+    code: "PAYMENT_UNCONFIRMED"
+  });
+  assert.equal(pendingOutcome.kind, "pending_confirmation");
+  assert.equal(pendingOutcome.clearPending, false);
+
+  const succeededOutcome = classifyGenerateResponse(200, {
+    job: {
+      jobId: "j-1", quoteId: "q-1", chainId: BASE_SEPOLIA_CHAIN_ID, action: "generate",
+      amountWei: "1000", txHash: TX_1, status: "succeeded", retryCount: 1, maxRetries: 3,
+      uncertainTimeoutCount: 0, maxUncertainTimeouts: 1, canRetry: false, commitStatus: "none",
+      previewUrl: "/app/api/mixtape-cover/jobs/j-1/preview", groveUri: null, groveUrl: null,
+      groveStorageKey: null, prompt: "Synth", title: "Tape", lastErrorCode: null,
+      lastErrorMsg: null, updatedAt: 1
+    }
+  });
+  assert.equal(succeededOutcome.kind, "succeeded");
+  assert.equal(succeededOutcome.clearPending, true);
+
+  const retryableOutcome = classifyGenerateResponse(502, {
+    error: "Upstream 503",
+    code: "PROVIDER_ERROR",
+    retryable: true,
+    job: {
+      jobId: "j-1", quoteId: "q-1", chainId: BASE_SEPOLIA_CHAIN_ID, action: "generate",
+      amountWei: "1000", txHash: TX_1, status: "failed_retryable", retryCount: 1, maxRetries: 3,
+      uncertainTimeoutCount: 0, maxUncertainTimeouts: 1, canRetry: true, commitStatus: "none",
+      previewUrl: null, groveUri: null, groveUrl: null, groveStorageKey: null,
+      prompt: "Synth", title: "Tape", lastErrorCode: "PROVIDER_ERROR",
+      lastErrorMsg: "Upstream 503", updatedAt: 1
+    }
+  });
+  assert.equal(retryableOutcome.kind, "retryable_failure");
+  assert.equal(retryableOutcome.clearPending, true);
+
+  const terminalOutcome = classifyGenerateResponse(422, {
+    error: "Transfer reverted",
+    code: "PAYMENT_TX_FAILED"
+  });
+  assert.equal(terminalOutcome.kind, "terminal_payment_error");
+  assert.equal(terminalOutcome.clearPending, true);
+
+  const transientOutcome = classifyGenerateResponse(503, {
+    error: "RPC timeout",
+    code: "INTERNAL_ERROR"
+  });
+  assert.equal(transientOutcome.kind, "transient_error");
+  assert.equal(transientOutcome.clearPending, false);
+
+  // 3. Lost payment after refresh before /generate: recovered via server pendingQuotes or localStorage.
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); }
+  };
+
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+
+    const localPending = {
+      stage: "tx_submitted" as const,
+      quoteId: q.quote_id,
+      txHash: TX_5,
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      walletAddress: WALLET_A,
+      amountWei: "1000",
+      prompt: "Neon boom bap collage",
+      title: "Tape 99",
+      createdAtMs: 1200_000
+    };
+    writeVerifiedPendingCoverPayment(storage, localPending);
+    assert.ok(store.has(pendingCoverStorageKey(WALLET_A)));
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.txHash, TX_5);
+
+    // Case A: PATCH never reached server — localStorage still recovers the payment.
+    const fromLocalOnly = mergeRecoverablePendingPayment({
+      localPending: readPendingCoverPayment(storage, WALLET_A),
+      serverPendingQuotes: [],
+      existingJobs: []
+    });
+    assert.equal(fromLocalOnly?.quoteId, q.quote_id);
+    assert.equal(fromLocalOnly?.txHash, TX_5);
+
+    // Case B: PATCH reached server with prompt/title — recovers even with empty localStorage.
+    await recordQuoteSubmittedTx({
+      quoteId: q.quote_id,
+      walletAddress: WALLET_A,
+      txHash: TX_5,
+      nowSec: 1250,
+      prompt: "Neon boom bap collage",
+      title: "Tape 99"
+    });
+    const pendingQuotes = await listPendingSubmittedQuotes(WALLET_A, BASE_SEPOLIA_CHAIN_ID, 1400, 3600);
+    assert.equal(pendingQuotes.length, 1);
+    assert.equal(pendingQuotes[0]!.prompt, "Neon boom bap collage");
+    assert.equal(pendingQuotes[0]!.title, "Tape 99");
+
+    const fromServerOnly = mergeRecoverablePendingPayment({
+      localPending: null,
+      serverPendingQuotes: pendingQuotes,
+      existingJobs: []
+    });
+    assert.equal(fromServerOnly?.quoteId, q.quote_id);
+    assert.equal(fromServerOnly?.txHash, TX_5);
+
+    // Case C: Once /generate claims the job, pending quote disappears from server & reconciliation clears localStorage.
+    const claim = await claimPaidCoverJob({
+      quote: q, txHash: TX_5, logIndex: 0, blockNumber: 105, blockTimeSec: 1260,
+      prompt: "Neon boom bap collage", title: "Tape 99",
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    assert.equal(
+      (await listPendingSubmittedQuotes(WALLET_A, BASE_SEPOLIA_CHAIN_ID, 1400, 3600)).length,
+      0
+    );
+    const afterClaimed = mergeRecoverablePendingPayment({
+      localPending: readPendingCoverPayment(storage, WALLET_A),
+      serverPendingQuotes: pendingQuotes,
+      existingJobs: [
+        {
+          jobId: claim.job.job_id, quoteId: q.quote_id, chainId: BASE_SEPOLIA_CHAIN_ID,
+          action: "generate", amountWei: "1000", txHash: TX_5, status: "paid",
+          retryCount: 0, maxRetries: 3, uncertainTimeoutCount: 0, maxUncertainTimeouts: 1,
+          canRetry: true, commitStatus: "none", previewUrl: null, groveUri: null,
+          groveUrl: null, groveStorageKey: null, prompt: "Neon boom bap collage",
+          title: "Tape 99", lastErrorCode: null, lastErrorMsg: null, updatedAt: Date.now()
+        }
+      ]
+    });
+    assert.equal(afterClaimed, null);
+  });
+});
+
+test("pre-hash smart-wallet persistence: verifies storage, blocks duplicate submit, and resumes after tab close post-sendCalls", async () => {
+  const CALLS_ID = `0x${"d".repeat(64)}` as Hex;
+  const CALL_DATA = "0xa9059cbb" as Hex;
+  const makeMemoryStorage = () => {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); }
+    };
+  };
+
+  await withIsolatedDb(async () => {
+    const q = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    const quotePayload = {
+      quoteId: q.quote_id,
+      walletAddress: WALLET_A,
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      action: "generate" as const,
+      amountWei: "1000",
+      balanceWei: "5000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300
+    };
+
+    // 1. Storage write failure / read-back mismatch aborts BEFORE sendCalls is ever invoked.
+    let sendCallsCount = 0;
+    const baseClient = (overrides: Partial<SmartWalletCallsClient> = {}): SmartWalletCallsClient => ({
+      requestAccount: async () => ({ address: WALLET_A }),
+      sendCalls: async () => {
+        sendCallsCount++;
+        return { id: CALLS_ID };
+      },
+      waitForCallsStatus: async () => ({
+        status: "success",
+        receipts: [{ transactionHash: TX_5 }]
+      }),
+      ...overrides
+    });
+
+    const throwingStorage = {
+      getItem: () => null,
+      setItem: () => { throw new Error("QuotaExceededError"); },
+      removeItem: () => {}
+    };
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: throwingStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Pre-hash test",
+        title: "Tape"
+      }),
+      (err: unknown) => err instanceof CoverStorageUnavailableError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    const silentDropStorage = {
+      getItem: () => null,
+      setItem: () => { /* silently drops write */ },
+      removeItem: () => {}
+    };
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: silentDropStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Pre-hash test",
+        title: "Tape"
+      }),
+      (err: unknown) => err instanceof CoverStorageUnavailableError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    // 2. Definite user rejection clears initiating state; uncertain error preserves it.
+    const rejectStorage = makeMemoryStorage();
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient({
+          sendCalls: async () => {
+            throw Object.assign(new Error("User rejected the request"), { code: 4001 });
+          }
+        }),
+        storage: rejectStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Rejected",
+        title: "Tape"
+      })
+    );
+    assert.equal(readPendingCoverPayment(rejectStorage, WALLET_A), null);
+
+    const uncertainStorage = makeMemoryStorage();
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient({
+          sendCalls: async () => {
+            throw new Error("Network connection dropped");
+          }
+        }),
+        storage: uncertainStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: quotePayload,
+        callData: CALL_DATA,
+        prompt: "Uncertain",
+        title: "Tape"
+      })
+    );
+    assert.equal(readPendingCoverPayment(uncertainStorage, WALLET_A)?.stage, "initiating");
+
+    // 3. Cross-tab unresolved payment blocks a second submission.
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage: uncertainStorage,
+        walletAddress: WALLET_A,
+        nowMs: 1100_000,
+        quote: { ...quotePayload, quoteId: "q-second" },
+        callData: CALL_DATA,
+        prompt: "Second attempt",
+        title: "Tape 2"
+      }),
+      (err: unknown) => err instanceof CoverPendingPaymentError
+    );
+    assert.equal(sendCallsCount, 0);
+
+    // 4. Tab closed IMMEDIATELY after sendCalls (before txHash returns), then resumed with 0 extra charges.
+    const storage = makeMemoryStorage();
+    const tab1Result = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient({
+        waitForCallsStatus: async () => {
+          throw new Error("Tab closed before receipt returned");
+        }
+      }),
+      storage,
+      walletAddress: WALLET_A,
+      nowMs: 1100_000,
+      quote: quotePayload,
+      callData: CALL_DATA,
+      prompt: "Interrupted smart wallet cover",
+      title: "Midnight Tape"
+    });
+    assert.equal(sendCallsCount, 1);
+    assert.equal(tab1Result.outcome, "calls_pending");
+
+    // Verify callsId is durably persisted while txHash is still absent.
+    const persistedAfterClose = readPendingCoverPayment(storage, WALLET_A);
+    assert.ok(persistedAfterClose);
+    assert.equal(persistedAfterClose.stage, "calls_submitted");
+    assert.equal(persistedAfterClose.callsId, CALLS_ID);
+    assert.equal(persistedAfterClose.txHash, undefined);
+
+    // Reconciling on fresh tab reload preserves the calls_submitted entry.
+    const rehydrated = mergeRecoverablePendingPayment({
+      localPending: persistedAfterClose,
+      serverPendingQuotes: [],
+      existingJobs: []
+    });
+    assert.ok(rehydrated);
+    assert.equal(rehydrated.stage, "calls_submitted");
+    assert.equal(rehydrated.callsId, CALLS_ID);
+
+    // Attempting a NEW payment while calls_submitted is unresolved must be blocked.
+    await assert.rejects(
+      submitOrResumeSmartWalletCoverPayment({
+        client: baseClient(),
+        storage,
+        walletAddress: WALLET_A,
+        nowMs: 1110_000,
+        quote: { ...quotePayload, quoteId: "q-new-charge" },
+        callData: CALL_DATA,
+        prompt: "Duplicate charge attempt",
+        title: "Dup"
+      }),
+      (err: unknown) => err instanceof CoverPendingPaymentError
+    );
+    assert.equal(sendCallsCount, 1);
+
+    // Fresh tab resumes via callsId — sendCalls MUST NOT run again.
+    const resumed = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient(),
+      storage,
+      walletAddress: WALLET_A,
+      existingPending: rehydrated
+    });
+    assert.equal(sendCallsCount, 1, "resuming callsId must never trigger a second sendCalls");
+    assert.equal(resumed.outcome, "tx_ready");
+    if (resumed.outcome !== "tx_ready") return;
+    assert.equal(resumed.txHash, TX_5);
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.stage, "tx_submitted");
+    assert.equal(readPendingCoverPayment(storage, WALLET_A)?.txHash, TX_5);
+
+    // Complete server claim -> generate -> idempotent Grove commit with 1 receipt & 1 job.
+    const claim = await claimPaidCoverJob({
+      quote: q, txHash: resumed.txHash, logIndex: 0, blockNumber: 106, blockTimeSec: 1120,
+      prompt: resumed.pending.prompt, title: resumed.pending.title,
+      maxRetries: 3, maxUncertainTimeouts: 1
+    });
+    assert.equal(claim.outcome, "claimed");
+    if (claim.outcome !== "claimed") return;
+    const gen = await executeCoverJobGeneration({
+      jobId: claim.job.job_id,
+      walletAddress: WALLET_A,
+      config: { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 },
+      deps: { generateImpl: async () => ({ base64: Buffer.from("resumed-cover").toString("base64"), mimeType: "image/jpeg" }) }
+    });
+    assert.equal(gen.ok, true);
+    let uploads = 0;
+    const commit = await commitCoverJobToGrove({
+      jobId: claim.job.job_id,
+      walletAddress: WALLET_A,
+      uploaderOverride: async () => {
+        uploads++;
+        return { uri: "lens://resumed-cover", storageKey: "resumed-cover", url: "https://api.grove.storage/resumed-cover" };
+      }
+    });
+    assert.equal(commit.ok, true);
+    assert.equal(uploads, 1);
+    assert.equal((await sqlAll("SELECT * FROM paid_tx_receipts")).length, 1);
+    assert.equal((await sqlAll("SELECT * FROM mixtape_cover_jobs")).length, 1);
+
+    // 5. On-chain failure on resume clears pending state so user is not stuck.
+    const failStorage = makeMemoryStorage();
+    const qFail = { ...quotePayload, quoteId: "q-fail" };
+    const failSubmit = await submitOrResumeSmartWalletCoverPayment({
+      client: baseClient({
+        waitForCallsStatus: async () => ({ status: "failure" })
+      }),
+      storage: failStorage,
+      walletAddress: WALLET_A,
+      nowMs: 1100_000,
+      quote: qFail,
+      callData: CALL_DATA,
+      prompt: "Fail test",
+      title: "Fail"
+    });
+    assert.equal(failSubmit.outcome, "failed");
+    assert.equal(readPendingCoverPayment(failStorage, WALLET_A), null);
+  });
+});

@@ -168,7 +168,27 @@ function cspStyleHosts() {
 }
 
 function cspImgHosts() {
-  const imgHosts = new Set([...cspFrameHosts(), ...cspConnectHosts(), ...defaultAdSenseImgHosts]);
+  const groveHosts = ["https://api.grove.storage"];
+  for (const key of [
+    "NEXT_PUBLIC_GROVE_ORIGIN",
+    "MIXTAPE_COVER_SEPOLIA_GROVE_API_URL",
+    "MIXTAPE_COVER_MAINNET_GROVE_API_URL"
+  ]) {
+    const raw = process.env[key]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "https:") groveHosts.push(parsed.origin);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  const imgHosts = new Set([
+    ...cspFrameHosts(),
+    ...cspConnectHosts(),
+    ...defaultAdSenseImgHosts,
+    ...groveHosts
+  ]);
   return [...imgHosts];
 }
 

@@ -172,7 +172,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
           </div>
           <div className={page === "playlists" || params.get("all") === "1" ? "mt-playlist-grid" : "mt-playlist-rail"}>
             {mixes.map((mix) => <Link key={mix.id} className="mt-playlist-card" href={`/?mix=${mix.id}`}>
-              <PlaylistArt title={mix.title} id={mix.id}/><span className="mt-card-overlay"/>
+              <PlaylistArt title={mix.title} id={mix.id} coverUrl={mix.coverUrl}/><span className="mt-card-overlay"/>
               <span className="mt-card-top"><strong>{mix.title}</strong><small>{mix.genre || mix.vibe || "Mixtape"}</small></span>
               <span className="mt-card-bottom"><span>{mix.creators?.join(" / ") || mix.djPersona || "Creative Mixtape"}</span><span>{mix.tracks.length} tracks <b>↗</b></span></span>
             </Link>)}
@@ -235,7 +235,7 @@ export default function MixtapeHome({ initialMixes, initialCreator, profileCreat
       </div>
       <p className="mt-note" role="status">{searching ? "Searching your crate…" : `${visibleSearchMixes.length} playlists · ${visibleSearchSongs.length} tracks`}</p>
       {searchError ? <p role="alert" className="mt-error">{searchError}</p> : null}
-      <h3>PLAYLISTS</h3><div className="mt-search-results">{visibleSearchMixes.map((mix) => <Link key={mix.id} href={`/?mix=${mix.id}`} onClick={() => setSearchOpen(false)}><PlaylistArt compact title={mix.title} id={mix.id}/><span><strong>{mix.title}</strong><small>{mix.genre || mix.vibe}</small></span><span>↗</span></Link>)}</div>
+      <h3>PLAYLISTS</h3><div className="mt-search-results">{visibleSearchMixes.map((mix) => <Link key={mix.id} href={`/?mix=${mix.id}`} onClick={() => setSearchOpen(false)}><PlaylistArt compact title={mix.title} id={mix.id} coverUrl={mix.coverUrl}/><span><strong>{mix.title}</strong><small>{mix.genre || mix.vibe}</small></span><span>↗</span></Link>)}</div>
       <h3>TRACKS</h3><div className="mt-search-results">{visibleSearchSongs.map((song) => {
         const containing = visibleSearchMixes.find((mix) => mix.tracks.some((track) => track.songId === song.id));
         const index = containing?.tracks.findIndex((track) => track.songId === song.id) ?? 0;

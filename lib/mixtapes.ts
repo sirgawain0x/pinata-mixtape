@@ -5,6 +5,7 @@ export { slugifyMixTitle };
 import { parseAllowedEmbedUrl, resolveEmbedSourceKind, type EmbedSourceKind } from "./embed-sources";
 import { isCreativeTvConfigured, parseCreativeTvUrl, resolvePlaybackByAssetId } from "./creative-tv";
 import { searchMusicBrainzRecordings } from "./musicbrainz";
+import { normalizeMixCoverUrl } from "./mixtape-cover/cover-url";
 import Database from "better-sqlite3";
 
 import { dbReady, getSqliteDatabase, useLibsql } from "./db";
@@ -95,6 +96,7 @@ export type MixInput = {
   duration?: string;
   djPersona?: string;
   coverTheme?: string;
+  coverUrl?: string;
   shareNote?: string;
   tags?: string[];
   tracks?: TrackInput[];
@@ -118,6 +120,7 @@ export type Mix = {
   duration: string;
   djPersona: string;
   coverTheme: string;
+  coverUrl: string;
   shareNote: string;
   tags: string[];
   tracks: MixTrack[];
@@ -172,6 +175,7 @@ type MixRow = {
   duration: string | null;
   dj_persona: string | null;
   cover_theme: string | null;
+  cover_url?: string | null;
   share_note: string | null;
   tags: string;
   tracks: string;
@@ -450,6 +454,7 @@ async function mapMix(row: MixRow): Promise<Mix> {
     duration: row.duration ?? "",
     djPersona: row.dj_persona ?? "",
     coverTheme: row.cover_theme ?? "",
+    coverUrl: row.cover_url?.trim() ?? "",
     shareNote: row.share_note ?? "",
     tags: parseList(row.tags),
     tracks: await listTracksForMix(row.id),
@@ -1086,10 +1091,10 @@ export async function createMix(input: MixInput): Promise<Mix> {
 
   const result = await sqlRun(
     `INSERT INTO mixes (
-        title, description, vibe, use_case, duration, dj_persona, cover_theme, share_note, tags, tracks,
+        title, description, vibe, use_case, duration, dj_persona, cover_theme, cover_url, share_note, tags, tracks,
         is_public, slug, published_at, creator_id, creators, genre, source_url
       ) VALUES (
-        @title, @description, @vibe, @useCase, @duration, @djPersona, @coverTheme, @shareNote, @tags, '[]',
+        @title, @description, @vibe, @useCase, @duration, @djPersona, @coverTheme, @coverUrl, @shareNote, @tags, '[]',
         @isPublic, @slug, @publishedAt, @creatorId, @creators, @genre, @sourceUrl
       )`,
     {
@@ -1103,6 +1108,7 @@ export async function createMix(input: MixInput): Promise<Mix> {
       duration: input.duration?.trim() || "",
       djPersona: input.djPersona?.trim() || "",
       coverTheme: input.coverTheme?.trim() || "",
+      coverUrl: input.coverUrl === undefined ? "" : normalizeMixCoverUrl(input.coverUrl),
       shareNote: input.shareNote?.trim() || "",
       tags: JSON.stringify(normalizeList(input.tags)),
       isPublic: isPublic ? 1 : 0,
@@ -1157,6 +1163,7 @@ export async function updateMix(id: number, input: Partial<MixInput>): Promise<M
     duration: input.duration?.trim() ?? current.duration,
     djPersona: input.djPersona?.trim() ?? current.djPersona,
     coverTheme: input.coverTheme?.trim() ?? current.coverTheme,
+    coverUrl: input.coverUrl === undefined ? current.coverUrl : normalizeMixCoverUrl(input.coverUrl),
     shareNote: input.shareNote?.trim() ?? current.shareNote,
     tags: JSON.stringify(input.tags ? normalizeList(input.tags) : current.tags),
     isPublic: isPublic ? 1 : 0,
@@ -1178,6 +1185,7 @@ export async function updateMix(id: number, input: Partial<MixInput>): Promise<M
          duration = @duration,
          dj_persona = @djPersona,
          cover_theme = @coverTheme,
+         cover_url = @coverUrl,
          share_note = @shareNote,
          tags = @tags,
          is_public = @isPublic,

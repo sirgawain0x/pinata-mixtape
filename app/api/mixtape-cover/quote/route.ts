@@ -1,0 +1,139 @@
+import { z } from "zod";
+import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
+import {
+  assertChainAllowed,
+  assertCoverFeatureEnabled,
+  CONFIRMATION_GRACE_SEC,
+  resolveActiveCoverChainId
+} from "../../../../lib/mixtape-cover/config";
+import { fetchCoverQuoteChainState } from "../../../../lib/mixtape-cover/crtvai-verifier";
+import {
+  createCoverQuote,
+  recordQuoteSubmittedTx
+} from "../../../../lib/mixtape-cover/db";
+import type { CoverQuoteResponse } from "../../../../lib/mixtape-cover/types";
+import { rateLimitHit } from "../../../../lib/rate-limit";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+const submitTxSchema = z.object({
+  quoteId: z.string().uuid(),
+  txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/),
+  prompt: z.string().trim().max(1000).optional(),
+  title: z.string().trim().max(120).optional()
+});
+
+export async function POST(request: Request) {
+  try {
+    assertCoverFeatureEnabled();
+    const auth = await resolveCoverCreator(request);
+    if (!rateLimitHit(`cover-quote:${auth.creator.id}`, 20, 60_000)) {
+      return Response.json(
+        { error: "Please wait a minute before requesting another quote.", code: "RATE_LIMITED" },
+        { status: 429 }
+      );
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const requestedChainId =
+      typeof body?.chainId === "number" && Number.isInteger(body.chainId)
+        ? body.chainId
+        : resolveActiveCoverChainId();
+
+    const config = assertChainAllowed(requestedChainId);
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      return Response.json(
+        { error: "Cover generation is currently unavailable.", code: "PROVIDER_NOT_CONFIGURED" },
+        { status: 503 }
+      );
+    }
+
+    const chainState = await fetchCoverQuoteChainState(config, auth.walletAddress);
+    const createdAtSec = chainState.blockTimestampSec;
+    const expiresAtSec = createdAtSec + config.quoteTtlSeconds;
+
+    const quote = await createCoverQuote({
+      creatorId: auth.creator.id,
+      walletAddress: auth.walletAddress,
+      chainId: config.chainId,
+      tokenAddress: config.tokenAddress,
+      treasuryAddress: config.treasuryAddress,
+      amountWei: String(config.generatePriceWei),
+      startBlock: chainState.blockNumber,
+      createdAtSec,
+      expiresAtSec
+    });
+
+    const response: CoverQuoteResponse = {
+      quoteId: quote.quote_id,
+      walletAddress: auth.walletAddress,
+      chainId: quote.chain_id,
+      tokenAddress: config.tokenAddress,
+      treasuryAddress: config.treasuryAddress,
+      action: "generate",
+      amountWei: quote.amount_wei,
+      balanceWei: String(chainState.balanceWei),
+      startBlock: quote.start_block,
+      createdAtSec: quote.created_at_sec,
+      expiresAtSec: quote.expires_at_sec
+    };
+
+    return Response.json(response, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    const { status, body } = errorStatusAndPayload(error, "Unable to create cover quote.");
+    return Response.json(body, { status });
+  }
+}
+
+export async function PATCH(request: Request) {
+  try {
+    assertCoverFeatureEnabled();
+    const auth = await resolveCoverCreator(request);
+    if (!rateLimitHit(`cover-quote-tx:${auth.creator.id}`, 30, 60_000)) {
+      return Response.json(
+        { error: "Please wait a moment.", code: "RATE_LIMITED" },
+        { status: 429 }
+      );
+    }
+
+    const parsed = submitTxSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Valid quoteId and txHash are required.", code: "INVALID_INPUT" },
+        { status: 400 }
+      );
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { recorded, quote } = await recordQuoteSubmittedTx({
+      quoteId: parsed.data.quoteId,
+      walletAddress: auth.walletAddress,
+      txHash: parsed.data.txHash,
+      nowSec,
+      prompt: parsed.data.prompt,
+      title: parsed.data.title,
+      graceSec: CONFIRMATION_GRACE_SEC
+    });
+
+    if (!quote) {
+      return Response.json(
+        { error: "Quote not found for this wallet.", code: "QUOTE_NOT_FOUND" },
+        { status: 404 }
+      );
+    }
+
+    return Response.json(
+      {
+        recorded,
+        quoteId: quote.quote_id,
+        submittedTxHash: quote.submitted_tx_hash,
+        submittedAtSec: quote.submitted_at_sec
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (error) {
+    const { status, body } = errorStatusAndPayload(error, "Unable to record submitted transaction.");
+    return Response.json(body, { status });
+  }
+}

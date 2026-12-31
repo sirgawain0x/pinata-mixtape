@@ -65,7 +65,7 @@ describe("libsql resilience and schema bootstrap fast-path", () => {
     let executeMultipleCalls = 0;
 
     const tableCols: Record<string, string[]> = {
-      mixes: ["creators", "genre", "source_url", "is_public", "slug", "published_at", "creator_id"],
+      mixes: ["creators", "genre", "source_url", "cover_url", "is_public", "slug", "published_at", "creator_id"],
       songs: [
         "musicbrainz_id",
         "youtube_url",
@@ -82,7 +82,8 @@ describe("libsql resilience and schema bootstrap fast-path", () => {
         "livepeer_playback_id"
       ],
       mix_moments: ["segment_id"],
-      creators: [] // Simulate missing metoken_address only.
+      creators: [], // Simulate missing metoken_address only.
+      mixtape_cover_quotes: ["submitted_prompt", "submitted_title"]
     };
 
     const client = {

@@ -1827,8 +1827,179 @@
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.03);
 }
+.mt-art-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+
+#mixtape-ui .mt-cover-studio {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+#mixtape-ui .mt-cover-studio-preview {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+}
+#mixtape-ui .mt-cover-mockup {
+  display: flex;
+  width: min(100%, 288px);
+  aspect-ratio: 324 / 284;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.35);
+}
+#mixtape-ui .mt-cover-mockup-spine {
+  width: 24px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 4px 0 0 4px;
+  background: #141724;
+  padding: 6px 0;
+}
+#mixtape-ui .mt-cover-mockup-spine span {
+  display: block;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: rotate(-90deg);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.9);
+}
+#mixtape-ui .mt-cover-mockup-art {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 0 4px 4px 0;
+  background: #0d1019;
+}
+#mixtape-ui .mt-cover-mockup-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+#mixtape-ui .mt-cover-mockup-placeholder {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 6px;
+  padding: 16px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.72);
+  background-image:
+    linear-gradient(rgba(0, 245, 160, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 245, 160, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+#mixtape-ui .mt-cover-mockup-placeholder svg {
+  width: 36px;
+  height: 36px;
+  opacity: 0.65;
+}
+#mixtape-ui .mt-cover-mockup-placeholder strong {
+  font-size: 13px;
+  color: var(--mint);
+}
+#mixtape-ui .mt-cover-mockup-placeholder small {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.6);
+}
+#mixtape-ui .mt-cover-mockup-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(10, 12, 20, 0.78);
+  backdrop-filter: blur(4px);
+  color: white;
+  font-size: 12px;
+  text-align: center;
+  padding: 12px;
+}
+#mixtape-ui .mt-cover-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--mint);
+  animation: mt-cover-spin 0.8s linear infinite;
+}
+@keyframes mt-cover-spin {
+  to { transform: rotate(360deg); }
+}
+#mixtape-ui .mt-cover-mockup-glare {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.14), transparent 45%, rgba(255, 255, 255, 0.06));
+}
+#mixtape-ui .mt-cover-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.7);
+  text-align: center;
+}
+#mixtape-ui .mt-cover-studio-controls {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+#mixtape-ui .mt-cover-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 245, 160, 0.45);
+  background: rgba(0, 245, 160, 0.08);
+  font-size: 12px;
+}
+#mixtape-ui .mt-cover-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#mixtape-ui .mt-cover-chip {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+}
+#mixtape-ui .mt-cover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#mixtape-ui .mt-cover-attached {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+
 @media (max-width: 760px) {
-  #mixtape-ui .mt-predict-controls {
+  #mixtape-ui .mt-predict-controls,
+  #mixtape-ui .mt-cover-studio {
     grid-template-columns: minmax(0, 1fr);
   }
 }

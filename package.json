@@ -18,7 +18,8 @@
     "test:social": "tsx --test tests/social-composer.test.ts",
     "test:lens": "tsx --test tests/lens-operation.test.ts tests/lens-release-fixes.test.ts tests/lens-mutation-result.test.ts",
     "test:auth": "tsx --test tests/privy-config.test.ts tests/privy-session.test.ts tests/privy-recovery-login.test.ts tests/smart-wallet-config.test.ts",
-    "test:payments": "tsx --test tests/playlist-payments.test.ts"
+    "test:payments": "tsx --test tests/playlist-payments.test.ts",
+    "test:cover-payments": "tsx --test tests/mixtape-cover-payments.test.ts tests/mixtape-cover-libsql.test.ts"
   },
   "dependencies": {
     "@account-kit/core": "^4.88.1",

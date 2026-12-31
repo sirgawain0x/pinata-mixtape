@@ -73,6 +73,7 @@ export type Mix = {
   duration: string;
   djPersona: string;
   coverTheme: string;
+  coverUrl?: string;
   shareNote: string;
   tags: string[];
   tracks: Track[];
