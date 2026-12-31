@@ -35,6 +35,8 @@ export type CoverRunnerDeps = {
     prompt: string,
     options: { signal: AbortSignal }
   ) => Promise<GeneratedCoverImage>;
+  isEmergencyOffImpl?: () => Promise<boolean>;
+  reserveBudgetImpl?: typeof reserveGeminiCallBudget;
   nowMs?: () => number;
 };
 
@@ -109,32 +111,56 @@ export async function executeCoverJobGeneration(params: {
   const fencingToken = leasedJob.lease_fencing_token;
   const effectivePrompt = (params.prompt?.trim() || leasedJob.prompt).trim();
 
-  if (await isCoverEmergencyOffInDb()) {
+  let emergencyOff = false;
+  let budget: Awaited<ReturnType<typeof reserveGeminiCallBudget>>;
+  try {
+    const checkEmergencyOff = params.deps?.isEmergencyOffImpl ?? isCoverEmergencyOffInDb;
+    emergencyOff = await checkEmergencyOff();
+    if (emergencyOff) {
+      const released = await releaseCoverJobLeaseWithoutPenalty({
+        jobId: leasedJob.job_id,
+        fencingToken,
+        errorCode: "COVER_EMERGENCY_STOPPED",
+        errorMessage: "Mixtape cover generation is temporarily paused.",
+        nowMs: nowFn()
+      });
+      return {
+        ok: false,
+        status: 503,
+        code: "COVER_EMERGENCY_STOPPED",
+        error: "Mixtape cover generation is temporarily paused. Your payment is preserved for free recovery.",
+        retryable: true,
+        job: released.job ? toCoverJobSummary(released.job, nowFn()) : undefined
+      };
+    }
+
+    const reserveBudget = params.deps?.reserveBudgetImpl ?? reserveGeminiCallBudget;
+    budget = await reserveBudget({
+      chainId: params.config.chainId,
+      jobId: leasedJob.job_id,
+      walletAddress: params.walletAddress,
+      model: resolveGeminiCoverModel(),
+      maxCalls: params.config.maxGeminiCalls,
+      nowMs: nowFn()
+    });
+  } catch {
     const released = await releaseCoverJobLeaseWithoutPenalty({
       jobId: leasedJob.job_id,
       fencingToken,
-      errorCode: "COVER_EMERGENCY_STOPPED",
-      errorMessage: "Mixtape cover generation is temporarily paused.",
+      errorCode: "PRE_PROVIDER_ERROR",
+      errorMessage: "Temporary service error before cover generation.",
       nowMs: nowFn()
-    });
+    }).catch(() => ({ updated: false, job: undefined }));
     return {
       ok: false,
       status: 503,
-      code: "COVER_EMERGENCY_STOPPED",
-      error: "Mixtape cover generation is temporarily paused. Your payment is preserved for free recovery.",
+      code: "PRE_PROVIDER_ERROR",
+      error:
+        "Temporary service error before cover generation. You can retry free without paying CRTVAI again.",
       retryable: true,
       job: released.job ? toCoverJobSummary(released.job, nowFn()) : undefined
     };
   }
-
-  const budget = await reserveGeminiCallBudget({
-    chainId: params.config.chainId,
-    jobId: leasedJob.job_id,
-    walletAddress: params.walletAddress,
-    model: resolveGeminiCoverModel(),
-    maxCalls: params.config.maxGeminiCalls,
-    nowMs: nowFn()
-  });
 
   if (!budget.allowed) {
     const released = await releaseCoverJobLeaseWithoutPenalty({
@@ -143,7 +169,7 @@ export async function executeCoverJobGeneration(params: {
       errorCode: "GEMINI_SPEND_LIMIT_REACHED",
       errorMessage: "Pilot Gemini spending limit reached.",
       nowMs: nowFn()
-    });
+    }).catch(() => ({ updated: false, job: undefined }));
     return {
       ok: false,
       status: 503,

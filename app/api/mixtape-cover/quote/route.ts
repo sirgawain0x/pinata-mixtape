@@ -4,15 +4,14 @@ import {
   assertChainAllowed,
   assertCoverWalletAllowed,
   CONFIRMATION_GRACE_SEC,
-  resolveActiveCoverChainId,
-  SUBMITTED_CONFIRMATION_GRACE_SEC
+  resolveActiveCoverChainId
 } from "../../../../lib/mixtape-cover/config";
 import { fetchCoverQuoteChainState } from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
   assertCoverRuntimeEnabled,
-  createCoverQuote,
   getCoverPilotUsage,
-  recordQuoteSubmittedTx
+  recordQuoteSubmittedTx,
+  reserveAndCreateCoverQuote
 } from "../../../../lib/mixtape-cover/db";
 import type { CoverQuoteResponse } from "../../../../lib/mixtape-cover/types";
 import { rateLimitHit } from "../../../../lib/rate-limit";
@@ -58,7 +57,8 @@ export async function POST(request: Request) {
       const usage = await getCoverPilotUsage(
         config.chainId,
         Math.floor(Date.now() / 1000),
-        SUBMITTED_CONFIRMATION_GRACE_SEC
+        config.confirmationGraceSec,
+        config.submittedConfirmationGraceSec
       );
       if (config.maxPaidJobs != null && usage.paidJobsCount >= config.maxPaidJobs) {
         return Response.json(
@@ -83,6 +83,22 @@ export async function POST(request: Request) {
           { status: 409 }
         );
       }
+      if (
+        config.maxPaidJobs != null &&
+        usage.paidJobsCount +
+          usage.pendingSubmittedQuotesCount +
+          usage.activeUnsubmittedQuotesCount >=
+          config.maxPaidJobs
+      ) {
+        return Response.json(
+          {
+            error:
+              "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote.",
+            code: "PILOT_QUOTE_RESERVED"
+          },
+          { status: 409 }
+        );
+      }
       if (config.maxGeminiCalls != null && usage.geminiCallsCount >= config.maxGeminiCalls) {
         return Response.json(
           {
@@ -98,7 +114,7 @@ export async function POST(request: Request) {
     const createdAtSec = chainState.blockTimestampSec;
     const expiresAtSec = createdAtSec + config.quoteTtlSeconds;
 
-    const quote = await createCoverQuote({
+    const reserved = await reserveAndCreateCoverQuote({
       creatorId: auth.creator.id,
       walletAddress: auth.walletAddress,
       chainId: config.chainId,
@@ -107,8 +123,22 @@ export async function POST(request: Request) {
       amountWei: String(config.generatePriceWei),
       startBlock: chainState.blockNumber,
       createdAtSec,
-      expiresAtSec
+      expiresAtSec,
+      maxPaidJobs: config.maxPaidJobs,
+      maxGeminiCalls: config.maxGeminiCalls,
+      confirmationGraceSec: config.confirmationGraceSec,
+      submittedConfirmationGraceSec: config.submittedConfirmationGraceSec,
+      nowSec: Math.floor(Date.now() / 1000)
     });
+
+    if (reserved.outcome === "blocked") {
+      return Response.json(
+        { error: reserved.message, code: reserved.code },
+        { status: reserved.status }
+      );
+    }
+
+    const quote = reserved.quote;
 
     const response: CoverQuoteResponse = {
       quoteId: quote.quote_id,

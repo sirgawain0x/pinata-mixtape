@@ -48,6 +48,7 @@ import {
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   recordQuoteSubmittedTx,
+  reserveAndCreateCoverQuote,
   setCoverEmergencyOffInDb
 } from "../lib/mixtape-cover/db";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
@@ -1300,5 +1301,223 @@ test("private mainnet pilot: fail-closed allowlist, canonical CRTVAI token, 1-co
       (err: unknown) =>
         err instanceof CoverConfigError && err.status === 503 && err.code === "COVER_EMERGENCY_STOPPED"
     );
+  });
+});
+
+test("review fixes: atomic pilot quote capacity reservation and pre-provider lease release without penalty", async () => {
+  await withIsolatedDb(async () => {
+    // --- P1: Atomic pilot quote reservation ---
+    const [qRes1, qRes2] = await Promise.all([
+      reserveAndCreateCoverQuote({
+        creatorId: 1,
+        walletAddress: WALLET_A,
+        chainId: BASE_MAINNET_CHAIN_ID,
+        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+        treasuryAddress: TREASURY,
+        amountWei: "1000000000000000000",
+        startBlock: 100,
+        createdAtSec: 1000,
+        expiresAtSec: 1300,
+        maxPaidJobs: 1,
+        maxGeminiCalls: 4,
+        confirmationGraceSec: 900,
+        submittedConfirmationGraceSec: 3600,
+        nowSec: 1000
+      }),
+      reserveAndCreateCoverQuote({
+        creatorId: 2,
+        walletAddress: WALLET_B,
+        chainId: BASE_MAINNET_CHAIN_ID,
+        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+        treasuryAddress: TREASURY,
+        amountWei: "1000000000000000000",
+        startBlock: 100,
+        createdAtSec: 1000,
+        expiresAtSec: 1300,
+        maxPaidJobs: 1,
+        maxGeminiCalls: 4,
+        confirmationGraceSec: 900,
+        submittedConfirmationGraceSec: 3600,
+        nowSec: 1000
+      })
+    ]);
+
+    const createdQuotes = [qRes1, qRes2].filter((r) => r.outcome === "created");
+    const blockedQuotes = [qRes1, qRes2].filter((r) => r.outcome === "blocked");
+    assert.equal(createdQuotes.length, 1, "Exactly one concurrent pilot quote may be reserved");
+    assert.equal(blockedQuotes.length, 1);
+    if (blockedQuotes[0]?.outcome === "blocked") {
+      assert.equal(blockedQuotes[0].status, 409);
+      assert.equal(blockedQuotes[0].code, "PILOT_QUOTE_RESERVED");
+    }
+
+    // Still reserved at the end of the confirmation grace window (1300 + 900 = 2200).
+    const stillReserved = await reserveAndCreateCoverQuote({
+      creatorId: 2,
+      walletAddress: WALLET_B,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000000000000000000",
+      startBlock: 120,
+      createdAtSec: 2200,
+      expiresAtSec: 2500,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 2200
+    });
+    assert.equal(stillReserved.outcome, "blocked");
+    if (stillReserved.outcome === "blocked") {
+      assert.equal(stillReserved.code, "PILOT_QUOTE_RESERVED");
+    }
+
+    // Automatically released once past expiresAtSec + confirmationGraceSec (2201 > 2200).
+    const afterExpiry = await reserveAndCreateCoverQuote({
+      creatorId: 2,
+      walletAddress: WALLET_B,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000000000000000000",
+      startBlock: 130,
+      createdAtSec: 2201,
+      expiresAtSec: 2501,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 2201
+    });
+    assert.equal(afterExpiry.outcome, "created");
+    if (afterExpiry.outcome !== "created") return;
+
+    // Submitting a tx holds capacity through submittedConfirmationGraceSec (2501 + 3600 = 6101).
+    await recordQuoteSubmittedTx({
+      quoteId: afterExpiry.quote.quote_id,
+      walletAddress: WALLET_B,
+      txHash: TX_3,
+      nowSec: 2300,
+      prompt: "Submitted pilot quote",
+      title: "Submitted"
+    });
+    const whileSubmitted = await reserveAndCreateCoverQuote({
+      creatorId: 1,
+      walletAddress: WALLET_A,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000000000000000000",
+      startBlock: 200,
+      createdAtSec: 5000,
+      expiresAtSec: 5300,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 5000
+    });
+    assert.equal(whileSubmitted.outcome, "blocked");
+    if (whileSubmitted.outcome === "blocked") {
+      assert.equal(whileSubmitted.status, 409);
+      assert.equal(whileSubmitted.code, "PILOT_PAYMENT_PENDING");
+    }
+
+    // --- P2: Pre-provider exception releases lease without burning final retry attempt ---
+    const jobClaim = await claimPaidCoverJob({
+      quote: afterExpiry.quote,
+      txHash: TX_3,
+      logIndex: 0,
+      blockNumber: 140,
+      blockTimeSec: 2310,
+      prompt: "Pre-provider throw test",
+      title: "Lease test",
+      maxRetries: 1,
+      maxUncertainTimeouts: 1,
+      maxPaidJobs: 1
+    });
+    assert.equal(jobClaim.outcome, "claimed");
+    if (jobClaim.outcome !== "claimed") return;
+
+    const runnerCfg = {
+      chainId: BASE_MAINNET_CHAIN_ID,
+      maxGeminiCalls: 4,
+      leaseTtlMs: 30_000,
+      leaseRenewIntervalMs: 10_000,
+      geminiTimeoutMs: 2000,
+      draftTtlMs: 60_000
+    };
+    let generateCalled = 0;
+
+    // 1. Emergency-off DB read throws on final allowed attempt (maxRetries=1).
+    const emergThrow = await executeCoverJobGeneration({
+      jobId: jobClaim.job.job_id,
+      walletAddress: WALLET_B,
+      config: runnerCfg,
+      deps: {
+        isEmergencyOffImpl: async () => {
+          throw new Error("Transient Turso read failure");
+        },
+        generateImpl: async () => {
+          generateCalled++;
+          throw new Error("Must not call provider");
+        }
+      }
+    });
+    assert.equal(emergThrow.ok, false);
+    if (!emergThrow.ok) {
+      assert.equal(emergThrow.status, 503);
+      assert.equal(emergThrow.code, "PRE_PROVIDER_ERROR");
+      assert.equal(emergThrow.retryable, true);
+      assert.equal(emergThrow.job?.status, "failed_retryable");
+      assert.equal(emergThrow.job?.retryCount, 0, "Emergency-check throw must not burn retry_count");
+      assert.equal(emergThrow.job?.canRetry, true);
+    }
+
+    // 2. Gemini budget reservation throws on final allowed attempt.
+    const budgetThrow = await executeCoverJobGeneration({
+      jobId: jobClaim.job.job_id,
+      walletAddress: WALLET_B,
+      config: runnerCfg,
+      deps: {
+        reserveBudgetImpl: async () => {
+          throw new Error("Transient Turso write timeout");
+        },
+        generateImpl: async () => {
+          generateCalled++;
+          throw new Error("Must not call provider");
+        }
+      }
+    });
+    assert.equal(budgetThrow.ok, false);
+    if (!budgetThrow.ok) {
+      assert.equal(budgetThrow.status, 503);
+      assert.equal(budgetThrow.code, "PRE_PROVIDER_ERROR");
+      assert.equal(budgetThrow.retryable, true);
+      assert.equal(budgetThrow.job?.status, "failed_retryable");
+      assert.equal(budgetThrow.job?.retryCount, 0, "Budget-check throw must not burn retry_count");
+    }
+    assert.equal(generateCalled, 0);
+
+    // 3. Immediate free retry succeeds on the preserved final attempt!
+    const recovered = await executeCoverJobGeneration({
+      jobId: jobClaim.job.job_id,
+      walletAddress: WALLET_B,
+      config: runnerCfg,
+      deps: {
+        generateImpl: async () => {
+          generateCalled++;
+          return {
+            base64: Buffer.from("recovered-after-pre-provider-error").toString("base64"),
+            mimeType: "image/jpeg"
+          };
+        }
+      }
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(generateCalled, 1);
+    assert.equal(recovered.job?.status, "succeeded");
+    assert.equal(recovered.job?.retryCount, 1);
   });
 });

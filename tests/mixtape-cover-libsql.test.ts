@@ -13,6 +13,7 @@ import {
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   recordQuoteSubmittedTx,
+  reserveAndCreateCoverQuote,
   reserveGeminiCallBudget
 } from "../lib/mixtape-cover/db";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
@@ -247,4 +248,48 @@ test("libSQL atomic pilot cap (maxPaidJobs=1) and atomic Gemini call budget cap"
   assert.equal([b1, b2].filter((b) => b.allowed).length, 1);
   assert.equal([b1, b2].filter((b) => !b.allowed).length, 1);
   assert.equal((await sqlAll("SELECT * FROM mixtape_cover_provider_calls")).length, 1);
+});
+
+test("libSQL atomic pilot quote capacity reservation allows only one payable quote", async () => {
+  const [qr1, qr2] = await Promise.all([
+    reserveAndCreateCoverQuote({
+      creatorId: 1,
+      walletAddress: WALLET_A,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 1000
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 2,
+      walletAddress: WALLET_B,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300,
+      maxPaidJobs: 1,
+      maxGeminiCalls: 4,
+      confirmationGraceSec: 900,
+      submittedConfirmationGraceSec: 3600,
+      nowSec: 1000
+    })
+  ]);
+
+  assert.equal([qr1, qr2].filter((r) => r.outcome === "created").length, 1);
+  assert.equal(
+    [qr1, qr2].filter((r) => r.outcome === "blocked" && r.code === "PILOT_QUOTE_RESERVED").length,
+    1
+  );
+  assert.equal((await sqlAll("SELECT * FROM mixtape_cover_quotes")).length, 1);
 });

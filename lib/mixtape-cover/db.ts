@@ -108,8 +108,22 @@ export type CoverDraftRow = {
 export type CoverPilotUsage = {
   paidJobsCount: number;
   pendingSubmittedQuotesCount: number;
+  activeUnsubmittedQuotesCount: number;
   geminiCallsCount: number;
 };
+
+export type ReserveCoverQuoteResult =
+  | { outcome: "created"; quote: CoverQuoteRow }
+  | {
+      outcome: "blocked";
+      status: 409 | 503;
+      code:
+        | "PILOT_LIMIT_REACHED"
+        | "PILOT_PAYMENT_PENDING"
+        | "PILOT_QUOTE_RESERVED"
+        | "GEMINI_SPEND_LIMIT_REACHED";
+      message: string;
+    };
 
 export type ReserveGeminiBudgetResult =
   | { allowed: true; callId: string; used: number; limit: number | null }
@@ -145,9 +159,10 @@ export async function assertCoverRuntimeEnabled(): Promise<void> {
 export async function getCoverPilotUsage(
   chainId: number,
   nowSec = Math.floor(Date.now() / 1000),
-  graceSec = 3600
+  confirmationGraceSec = 900,
+  submittedConfirmationGraceSec = 3600
 ): Promise<CoverPilotUsage> {
-  const [paidRow, pendingRow, callsRow] = await Promise.all([
+  const [paidRow, pendingRow, unsubmittedRow, callsRow] = await Promise.all([
     sqlGet<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?",
       [chainId]
@@ -161,7 +176,18 @@ export async function getCoverPilotUsage(
           AND NOT EXISTS (
             SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
           )`,
-      [chainId, graceSec, nowSec]
+      [chainId, submittedConfirmationGraceSec, nowSec]
+    ),
+    sqlGet<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt
+         FROM mixtape_cover_quotes q
+        WHERE q.chain_id = ?
+          AND q.submitted_tx_hash IS NULL
+          AND (q.expires_at_sec + ?) >= ?
+          AND NOT EXISTS (
+            SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+          )`,
+      [chainId, confirmationGraceSec, nowSec]
     ),
     sqlGet<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM mixtape_cover_provider_calls WHERE chain_id = ?",
@@ -172,6 +198,7 @@ export async function getCoverPilotUsage(
   return {
     paidJobsCount: Number(paidRow?.cnt ?? 0),
     pendingSubmittedQuotesCount: Number(pendingRow?.cnt ?? 0),
+    activeUnsubmittedQuotesCount: Number(unsubmittedRow?.cnt ?? 0),
     geminiCallsCount: Number(callsRow?.cnt ?? 0)
   };
 }
@@ -370,6 +397,304 @@ export async function createCoverQuote(input: {
   );
   if (!row) throw new Error("Failed to persist cover quote.");
   return row;
+}
+
+/**
+ * Atomically checks pilot paid-job / pending-payment / active-quote capacity and
+ * Gemini spend budget inside a single write transaction before inserting a payable quote.
+ * Guarantees two concurrent sessions/devices cannot both receive payable quotes beyond `maxPaidJobs`.
+ */
+export async function reserveAndCreateCoverQuote(input: {
+  creatorId: number;
+  walletAddress: string;
+  chainId: number;
+  tokenAddress: string;
+  treasuryAddress: string;
+  amountWei: string;
+  startBlock: number;
+  createdAtSec: number;
+  expiresAtSec: number;
+  maxPaidJobs: number | null;
+  maxGeminiCalls: number | null;
+  confirmationGraceSec: number;
+  submittedConfirmationGraceSec: number;
+  nowSec?: number;
+  nowMs?: number;
+}): Promise<ReserveCoverQuoteResult> {
+  const quoteId = randomUUID();
+  const nowMs = input.nowMs ?? Date.now();
+  const nowSec = input.nowSec ?? input.createdAtSec;
+  const wallet = input.walletAddress.toLowerCase();
+  const token = input.tokenAddress.toLowerCase();
+  const treasury = input.treasuryAddress.toLowerCase();
+  const checkGemini = typeof input.maxGeminiCalls === "number" && input.maxGeminiCalls > 0;
+  const checkPaid = typeof input.maxPaidJobs === "number" && input.maxPaidJobs > 0;
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await dbReady();
+      if (useLibsql()) {
+        const tx = await getLibsqlClient().transaction("write");
+        let settled = false;
+        try {
+          if (checkGemini) {
+            const callsRow = await txGet<{ cnt: number }>(
+              tx,
+              "SELECT COUNT(*) AS cnt FROM mixtape_cover_provider_calls WHERE chain_id = ?",
+              [input.chainId]
+            );
+            if (Number(callsRow?.cnt ?? 0) >= input.maxGeminiCalls!) {
+              await tx.rollback();
+              settled = true;
+              return {
+                outcome: "blocked",
+                status: 503,
+                code: "GEMINI_SPEND_LIMIT_REACHED",
+                message: "Pilot Gemini spending limit reached. New cover payments are paused."
+              };
+            }
+          }
+
+          if (checkPaid) {
+            const paidRow = await txGet<{ cnt: number }>(
+              tx,
+              "SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?",
+              [input.chainId]
+            );
+            const paidCount = Number(paidRow?.cnt ?? 0);
+            if (paidCount >= input.maxPaidJobs!) {
+              await tx.rollback();
+              settled = true;
+              return {
+                outcome: "blocked",
+                status: 409,
+                code: "PILOT_LIMIT_REACHED",
+                message:
+                  "Pilot limit reached. You can still recover, retry, or save your paid cover free."
+              };
+            }
+
+            const pendingRow = await txGet<{ cnt: number }>(
+              tx,
+              `SELECT COUNT(*) AS cnt
+                 FROM mixtape_cover_quotes q
+                WHERE q.chain_id = ?
+                  AND q.submitted_tx_hash IS NOT NULL
+                  AND (q.expires_at_sec + ?) >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                  )`,
+              [input.chainId, input.submittedConfirmationGraceSec, nowSec]
+            );
+            const pendingSubmittedCount = Number(pendingRow?.cnt ?? 0);
+            if (paidCount + pendingSubmittedCount >= input.maxPaidJobs!) {
+              await tx.rollback();
+              settled = true;
+              return {
+                outcome: "blocked",
+                status: 409,
+                code: "PILOT_PAYMENT_PENDING",
+                message:
+                  "A cover payment is already pending confirmation. Check pending payment instead of paying again."
+              };
+            }
+
+            const unsubmittedRow = await txGet<{ cnt: number }>(
+              tx,
+              `SELECT COUNT(*) AS cnt
+                 FROM mixtape_cover_quotes q
+                WHERE q.chain_id = ?
+                  AND q.submitted_tx_hash IS NULL
+                  AND (q.expires_at_sec + ?) >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                  )`,
+              [input.chainId, input.confirmationGraceSec, nowSec]
+            );
+            const activeUnsubmittedCount = Number(unsubmittedRow?.cnt ?? 0);
+            if (paidCount + pendingSubmittedCount + activeUnsubmittedCount >= input.maxPaidJobs!) {
+              await tx.rollback();
+              settled = true;
+              return {
+                outcome: "blocked",
+                status: 409,
+                code: "PILOT_QUOTE_RESERVED",
+                message:
+                  "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote."
+              };
+            }
+          }
+
+          await txRun(
+            tx,
+            `INSERT INTO mixtape_cover_quotes (
+              quote_id, creator_id, wallet_address, chain_id, token_address, treasury_address,
+              action, amount_wei, start_block, created_at_sec, expires_at_sec, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?)`,
+            [
+              quoteId,
+              input.creatorId,
+              wallet,
+              input.chainId,
+              token,
+              treasury,
+              input.amountWei,
+              input.startBlock,
+              input.createdAtSec,
+              input.expiresAtSec,
+              nowMs
+            ]
+          );
+          const inserted = await txGet<CoverQuoteRow>(
+            tx,
+            "SELECT * FROM mixtape_cover_quotes WHERE quote_id = ?",
+            [quoteId]
+          );
+          if (!inserted) {
+            await tx.rollback();
+            settled = true;
+            throw new Error("Failed to read reserved cover quote.");
+          }
+          await tx.commit();
+          settled = true;
+          return { outcome: "created", quote: inserted };
+        } finally {
+          if (!settled) {
+            await tx.rollback().catch(() => {});
+          }
+          tx.close();
+        }
+      }
+
+      const db = getSqliteDatabase();
+      let result: ReserveCoverQuoteResult | null = null;
+      const runTx = db.transaction(() => {
+        if (checkGemini) {
+          const callsRow = db
+            .prepare("SELECT COUNT(*) AS cnt FROM mixtape_cover_provider_calls WHERE chain_id = ?")
+            .get(input.chainId) as { cnt: number } | undefined;
+          if (Number(callsRow?.cnt ?? 0) >= input.maxGeminiCalls!) {
+            result = {
+              outcome: "blocked",
+              status: 503,
+              code: "GEMINI_SPEND_LIMIT_REACHED",
+              message: "Pilot Gemini spending limit reached. New cover payments are paused."
+            };
+            return;
+          }
+        }
+
+        if (checkPaid) {
+          const paidRow = db
+            .prepare("SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?")
+            .get(input.chainId) as { cnt: number } | undefined;
+          const paidCount = Number(paidRow?.cnt ?? 0);
+          if (paidCount >= input.maxPaidJobs!) {
+            result = {
+              outcome: "blocked",
+              status: 409,
+              code: "PILOT_LIMIT_REACHED",
+              message:
+                "Pilot limit reached. You can still recover, retry, or save your paid cover free."
+            };
+            return;
+          }
+
+          const pendingRow = db
+            .prepare(
+              `SELECT COUNT(*) AS cnt
+                 FROM mixtape_cover_quotes q
+                WHERE q.chain_id = ?
+                  AND q.submitted_tx_hash IS NOT NULL
+                  AND (q.expires_at_sec + ?) >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                  )`
+            )
+            .get(input.chainId, input.submittedConfirmationGraceSec, nowSec) as
+            | { cnt: number }
+            | undefined;
+          const pendingSubmittedCount = Number(pendingRow?.cnt ?? 0);
+          if (paidCount + pendingSubmittedCount >= input.maxPaidJobs!) {
+            result = {
+              outcome: "blocked",
+              status: 409,
+              code: "PILOT_PAYMENT_PENDING",
+              message:
+                "A cover payment is already pending confirmation. Check pending payment instead of paying again."
+            };
+            return;
+          }
+
+          const unsubmittedRow = db
+            .prepare(
+              `SELECT COUNT(*) AS cnt
+                 FROM mixtape_cover_quotes q
+                WHERE q.chain_id = ?
+                  AND q.submitted_tx_hash IS NULL
+                  AND (q.expires_at_sec + ?) >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                  )`
+            )
+            .get(input.chainId, input.confirmationGraceSec, nowSec) as
+            | { cnt: number }
+            | undefined;
+          const activeUnsubmittedCount = Number(unsubmittedRow?.cnt ?? 0);
+          if (paidCount + pendingSubmittedCount + activeUnsubmittedCount >= input.maxPaidJobs!) {
+            result = {
+              outcome: "blocked",
+              status: 409,
+              code: "PILOT_QUOTE_RESERVED",
+              message:
+                "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote."
+            };
+            return;
+          }
+        }
+
+        db.prepare(
+          `INSERT INTO mixtape_cover_quotes (
+            quote_id, creator_id, wallet_address, chain_id, token_address, treasury_address,
+            action, amount_wei, start_block, created_at_sec, expires_at_sec, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'generate', ?, ?, ?, ?, ?)`
+        ).run(
+          quoteId,
+          input.creatorId,
+          wallet,
+          input.chainId,
+          token,
+          treasury,
+          input.amountWei,
+          input.startBlock,
+          input.createdAtSec,
+          input.expiresAtSec,
+          nowMs
+        );
+        const inserted = db
+          .prepare("SELECT * FROM mixtape_cover_quotes WHERE quote_id = ?")
+          .get(quoteId) as CoverQuoteRow | undefined;
+        if (!inserted) throw new Error("Failed to read reserved cover quote.");
+        result = { outcome: "created", quote: inserted };
+      });
+      runTx.immediate();
+      if (!result) throw new Error("Transaction completed without quote reservation outcome.");
+      return result;
+    } catch (error) {
+      if (isBusyError(error) && attempt < 5) {
+        await sleep(10 + Math.floor(Math.random() * 30));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  return {
+    outcome: "blocked",
+    status: 409,
+    code: "PILOT_QUOTE_RESERVED",
+    message: "Concurrent quote reservation conflict. Please retry shortly."
+  };
 }
 
 export async function getCoverQuoteForWallet(
