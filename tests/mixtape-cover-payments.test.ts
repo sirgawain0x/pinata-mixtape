@@ -48,6 +48,7 @@ import {
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   recordQuoteSubmittedTx,
+  releaseCoverQuoteReservation,
   reserveAndCreateCoverQuote,
   setCoverEmergencyOffInDb
 } from "../lib/mixtape-cover/db";
@@ -1351,30 +1352,41 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       assert.equal(blockedQuotes[0].code, "PILOT_QUOTE_RESERVED");
     }
 
-    // Still reserved at the end of the confirmation grace window (1300 + 900 = 2200).
-    const stillReserved = await reserveAndCreateCoverQuote({
+    // Expired unsubmitted quotes MUST stay reserved until reconciled on-chain or manually cleared.
+    const stillReservedAfterExpiry = await reserveAndCreateCoverQuote({
       creatorId: 2,
       walletAddress: WALLET_B,
       chainId: BASE_MAINNET_CHAIN_ID,
       tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
-      startBlock: 120,
-      createdAtSec: 2200,
-      expiresAtSec: 2500,
+      startBlock: 130,
+      createdAtSec: 999_999,
+      expiresAtSec: 1_000_299,
       maxPaidJobs: 1,
       maxGeminiCalls: 4,
       confirmationGraceSec: 900,
       submittedConfirmationGraceSec: 3600,
-      nowSec: 2200
+      nowSec: 999_999
     });
-    assert.equal(stillReserved.outcome, "blocked");
-    if (stillReserved.outcome === "blocked") {
-      assert.equal(stillReserved.code, "PILOT_QUOTE_RESERVED");
+    assert.equal(stillReservedAfterExpiry.outcome, "blocked");
+    if (stillReservedAfterExpiry.outcome === "blocked") {
+      assert.equal(stillReservedAfterExpiry.status, 409);
+      assert.equal(stillReservedAfterExpiry.code, "PILOT_QUOTE_RESERVED");
     }
 
-    // Automatically released once past expiresAtSec + confirmationGraceSec (2201 > 2200).
-    const afterExpiry = await reserveAndCreateCoverQuote({
+    // Explicit reconciliation release unlocks the slot for a fresh quote.
+    const firstQuote = createdQuotes[0];
+    if (firstQuote?.outcome !== "created") return;
+    assert.equal(
+      await releaseCoverQuoteReservation({
+        quoteId: firstQuote.quote.quote_id,
+        reason: "reconciled_unpaid_onchain"
+      }),
+      true
+    );
+
+    const afterManualRelease = await reserveAndCreateCoverQuote({
       creatorId: 2,
       walletAddress: WALLET_B,
       chainId: BASE_MAINNET_CHAIN_ID,
@@ -1390,12 +1402,12 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       submittedConfirmationGraceSec: 3600,
       nowSec: 2201
     });
-    assert.equal(afterExpiry.outcome, "created");
-    if (afterExpiry.outcome !== "created") return;
+    assert.equal(afterManualRelease.outcome, "created");
+    if (afterManualRelease.outcome !== "created") return;
 
-    // Submitting a tx holds capacity through submittedConfirmationGraceSec (2501 + 3600 = 6101).
+    // Expired submitted quotes MUST ALSO stay reserved until reconciled or manually cleared.
     await recordQuoteSubmittedTx({
-      quoteId: afterExpiry.quote.quote_id,
+      quoteId: afterManualRelease.quote.quote_id,
       walletAddress: WALLET_B,
       txHash: TX_3,
       nowSec: 2300,
@@ -1410,13 +1422,13 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 200,
-      createdAtSec: 5000,
-      expiresAtSec: 5300,
+      createdAtSec: 999_999,
+      expiresAtSec: 1_000_299,
       maxPaidJobs: 1,
       maxGeminiCalls: 4,
       confirmationGraceSec: 900,
       submittedConfirmationGraceSec: 3600,
-      nowSec: 5000
+      nowSec: 999_999
     });
     assert.equal(whileSubmitted.outcome, "blocked");
     if (whileSubmitted.outcome === "blocked") {
@@ -1426,7 +1438,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
 
     // --- P2: Pre-provider exception releases lease without burning final retry attempt ---
     const jobClaim = await claimPaidCoverJob({
-      quote: afterExpiry.quote,
+      quote: afterManualRelease.quote,
       txHash: TX_3,
       logIndex: 0,
       blockNumber: 140,
@@ -1438,6 +1450,14 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       maxPaidJobs: 1
     });
     assert.equal(jobClaim.outcome, "claimed");
+    // Cannot release a reservation once a paid job exists for that quote.
+    assert.equal(
+      await releaseCoverQuoteReservation({
+        quoteId: afterManualRelease.quote.quote_id,
+        reason: "should_not_release_paid_job"
+      }),
+      false
+    );
     if (jobClaim.outcome !== "claimed") return;
 
     const runnerCfg = {

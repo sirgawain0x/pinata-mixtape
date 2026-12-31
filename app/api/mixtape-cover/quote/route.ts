@@ -77,7 +77,7 @@ export async function POST(request: Request) {
         return Response.json(
           {
             error:
-              "A cover payment is already pending confirmation. Check pending payment instead of paying again.",
+              "A cover payment is pending or unresolved. It stays reserved until reconciled on-chain or manually cleared.",
             code: "PILOT_PAYMENT_PENDING"
           },
           { status: 409 }
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
         return Response.json(
           {
             error:
-              "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote.",
+              "A pilot quote is already reserved. Expired or uncertain quotes stay locked until reconciled on-chain or manually cleared.",
             code: "PILOT_QUOTE_RESERVED"
           },
           { status: 409 }

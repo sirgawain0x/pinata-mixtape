@@ -13,6 +13,7 @@ import {
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
   recordQuoteSubmittedTx,
+  releaseCoverQuoteReservation,
   reserveAndCreateCoverQuote,
   reserveGeminiCallBudget
 } from "../lib/mixtape-cover/db";
@@ -292,4 +293,54 @@ test("libSQL atomic pilot quote capacity reservation allows only one payable quo
     1
   );
   assert.equal((await sqlAll("SELECT * FROM mixtape_cover_quotes")).length, 1);
+
+  // Even far past quote expiry, reservation stays locked until reconciled/manually cleared.
+  const expiredRetry = await reserveAndCreateCoverQuote({
+    creatorId: 2,
+    walletAddress: WALLET_B,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN,
+    treasuryAddress: TREASURY,
+    amountWei: "1000",
+    startBlock: 200,
+    createdAtSec: 999_999,
+    expiresAtSec: 1_000_299,
+    maxPaidJobs: 1,
+    maxGeminiCalls: 4,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600,
+    nowSec: 999_999
+  });
+  assert.equal(expiredRetry.outcome, "blocked");
+  if (expiredRetry.outcome === "blocked") {
+    assert.equal(expiredRetry.code, "PILOT_QUOTE_RESERVED");
+  }
+
+  const winningQuote = qr1.outcome === "created" ? qr1.quote : qr2.outcome === "created" ? qr2.quote : null;
+  assert.ok(winningQuote);
+  assert.equal(
+    await releaseCoverQuoteReservation({
+      quoteId: winningQuote.quote_id,
+      reason: "reconciled_unpaid_libsql"
+    }),
+    true
+  );
+
+  const afterClear = await reserveAndCreateCoverQuote({
+    creatorId: 2,
+    walletAddress: WALLET_B,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN,
+    treasuryAddress: TREASURY,
+    amountWei: "1000",
+    startBlock: 200,
+    createdAtSec: 999_999,
+    expiresAtSec: 1_000_299,
+    maxPaidJobs: 1,
+    maxGeminiCalls: 4,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600,
+    nowSec: 999_999
+  });
+  assert.equal(afterClear.outcome, "created");
 });

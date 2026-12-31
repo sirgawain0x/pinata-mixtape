@@ -53,6 +53,8 @@ export type CoverQuoteRow = {
   submitted_at_sec: number | null;
   submitted_prompt: string | null;
   submitted_title: string | null;
+  reservation_released_at: number | null;
+  reservation_release_reason: string | null;
   created_at: number;
 };
 
@@ -158,36 +160,38 @@ export async function assertCoverRuntimeEnabled(): Promise<void> {
 
 export async function getCoverPilotUsage(
   chainId: number,
-  nowSec = Math.floor(Date.now() / 1000),
-  confirmationGraceSec = 900,
-  submittedConfirmationGraceSec = 3600
+  _nowSec?: number,
+  _confirmationGraceSec?: number,
+  _submittedConfirmationGraceSec?: number
 ): Promise<CoverPilotUsage> {
   const [paidRow, pendingRow, unsubmittedRow, callsRow] = await Promise.all([
     sqlGet<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?",
       [chainId]
     ),
+    // Keep expired or uncertain submitted quotes reserved until reconciled on-chain or manually cleared.
     sqlGet<{ cnt: number }>(
       `SELECT COUNT(*) AS cnt
          FROM mixtape_cover_quotes q
         WHERE q.chain_id = ?
           AND q.submitted_tx_hash IS NOT NULL
-          AND (q.expires_at_sec + ?) >= ?
+          AND q.reservation_released_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
           )`,
-      [chainId, submittedConfirmationGraceSec, nowSec]
+      [chainId]
     ),
+    // Keep expired or uncertain unsubmitted quotes reserved until reconciled on-chain or manually cleared.
     sqlGet<{ cnt: number }>(
       `SELECT COUNT(*) AS cnt
          FROM mixtape_cover_quotes q
         WHERE q.chain_id = ?
           AND q.submitted_tx_hash IS NULL
-          AND (q.expires_at_sec + ?) >= ?
+          AND q.reservation_released_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
           )`,
-      [chainId, confirmationGraceSec, nowSec]
+      [chainId]
     ),
     sqlGet<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM mixtape_cover_provider_calls WHERE chain_id = ?",
@@ -480,11 +484,11 @@ export async function reserveAndCreateCoverQuote(input: {
                  FROM mixtape_cover_quotes q
                 WHERE q.chain_id = ?
                   AND q.submitted_tx_hash IS NOT NULL
-                  AND (q.expires_at_sec + ?) >= ?
+                  AND q.reservation_released_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
                   )`,
-              [input.chainId, input.submittedConfirmationGraceSec, nowSec]
+              [input.chainId]
             );
             const pendingSubmittedCount = Number(pendingRow?.cnt ?? 0);
             if (paidCount + pendingSubmittedCount >= input.maxPaidJobs!) {
@@ -495,7 +499,7 @@ export async function reserveAndCreateCoverQuote(input: {
                 status: 409,
                 code: "PILOT_PAYMENT_PENDING",
                 message:
-                  "A cover payment is already pending confirmation. Check pending payment instead of paying again."
+                  "A cover payment is pending or unresolved. It stays reserved until reconciled on-chain or manually cleared."
               };
             }
 
@@ -505,11 +509,11 @@ export async function reserveAndCreateCoverQuote(input: {
                  FROM mixtape_cover_quotes q
                 WHERE q.chain_id = ?
                   AND q.submitted_tx_hash IS NULL
-                  AND (q.expires_at_sec + ?) >= ?
+                  AND q.reservation_released_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
                   )`,
-              [input.chainId, input.confirmationGraceSec, nowSec]
+              [input.chainId]
             );
             const activeUnsubmittedCount = Number(unsubmittedRow?.cnt ?? 0);
             if (paidCount + pendingSubmittedCount + activeUnsubmittedCount >= input.maxPaidJobs!) {
@@ -520,7 +524,7 @@ export async function reserveAndCreateCoverQuote(input: {
                 status: 409,
                 code: "PILOT_QUOTE_RESERVED",
                 message:
-                  "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote."
+                  "A pilot quote is already reserved. Expired or uncertain quotes stay locked until reconciled on-chain or manually cleared."
               };
             }
           }
@@ -606,14 +610,12 @@ export async function reserveAndCreateCoverQuote(input: {
                  FROM mixtape_cover_quotes q
                 WHERE q.chain_id = ?
                   AND q.submitted_tx_hash IS NOT NULL
-                  AND (q.expires_at_sec + ?) >= ?
+                  AND q.reservation_released_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
                   )`
             )
-            .get(input.chainId, input.submittedConfirmationGraceSec, nowSec) as
-            | { cnt: number }
-            | undefined;
+            .get(input.chainId) as { cnt: number } | undefined;
           const pendingSubmittedCount = Number(pendingRow?.cnt ?? 0);
           if (paidCount + pendingSubmittedCount >= input.maxPaidJobs!) {
             result = {
@@ -621,7 +623,7 @@ export async function reserveAndCreateCoverQuote(input: {
               status: 409,
               code: "PILOT_PAYMENT_PENDING",
               message:
-                "A cover payment is already pending confirmation. Check pending payment instead of paying again."
+                "A cover payment is pending or unresolved. It stays reserved until reconciled on-chain or manually cleared."
             };
             return;
           }
@@ -632,14 +634,12 @@ export async function reserveAndCreateCoverQuote(input: {
                  FROM mixtape_cover_quotes q
                 WHERE q.chain_id = ?
                   AND q.submitted_tx_hash IS NULL
-                  AND (q.expires_at_sec + ?) >= ?
+                  AND q.reservation_released_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
                   )`
             )
-            .get(input.chainId, input.confirmationGraceSec, nowSec) as
-            | { cnt: number }
-            | undefined;
+            .get(input.chainId) as { cnt: number } | undefined;
           const activeUnsubmittedCount = Number(unsubmittedRow?.cnt ?? 0);
           if (paidCount + pendingSubmittedCount + activeUnsubmittedCount >= input.maxPaidJobs!) {
             result = {
@@ -647,7 +647,7 @@ export async function reserveAndCreateCoverQuote(input: {
               status: 409,
               code: "PILOT_QUOTE_RESERVED",
               message:
-                "A payable pilot quote is already active. Complete that payment or wait for its reservation window to expire before requesting another quote."
+                "A pilot quote is already reserved. Expired or uncertain quotes stay locked until reconciled on-chain or manually cleared."
             };
             return;
           }
@@ -753,6 +753,27 @@ export async function recordQuoteSubmittedTx(params: {
   return { recorded: result.changes === 1, quote };
 }
 
+export async function releaseCoverQuoteReservation(params: {
+  quoteId: string;
+  reason: string;
+  nowMs?: number;
+}): Promise<boolean> {
+  const nowMs = params.nowMs ?? Date.now();
+  const reason = params.reason.trim().slice(0, 280) || "reconciled_unpaid";
+  const result = await sqlRun(
+    `UPDATE mixtape_cover_quotes
+        SET reservation_released_at = ?,
+            reservation_release_reason = ?
+      WHERE quote_id = ?
+        AND reservation_released_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = mixtape_cover_quotes.quote_id
+        )`,
+    [nowMs, reason, params.quoteId]
+  );
+  return result.changes === 1;
+}
+
 export async function listPendingSubmittedQuotes(
   walletAddress: string,
   chainId: number,
@@ -765,6 +786,7 @@ export async function listPendingSubmittedQuotes(
       WHERE q.wallet_address = ?
         AND q.chain_id = ?
         AND q.submitted_tx_hash IS NOT NULL
+        AND q.reservation_released_at IS NULL
         AND (q.expires_at_sec + ?) >= ?
         AND NOT EXISTS (
           SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id

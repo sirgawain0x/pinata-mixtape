@@ -380,9 +380,11 @@ export const MIXTAPE_COVER_SCHEMA_DDL = `
     expires_at_sec    INTEGER NOT NULL,
     submitted_tx_hash TEXT COLLATE NOCASE,
     submitted_at_sec  INTEGER,
-    submitted_prompt  TEXT,
-    submitted_title   TEXT,
-    created_at        INTEGER NOT NULL
+    submitted_prompt           TEXT,
+    submitted_title            TEXT,
+    reservation_released_at    INTEGER,
+    reservation_release_reason TEXT,
+    created_at                 INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_cover_quotes_wallet
     ON mixtape_cover_quotes(wallet_address, created_at DESC);
@@ -526,6 +528,16 @@ export function bootstrapSqlite(database: SqliteDb): void {
   }
   try {
     database.exec(`ALTER TABLE mixtape_cover_quotes ADD COLUMN submitted_title TEXT`);
+  } catch {
+    // exists
+  }
+  try {
+    database.exec(`ALTER TABLE mixtape_cover_quotes ADD COLUMN reservation_released_at INTEGER`);
+  } catch {
+    // exists
+  }
+  try {
+    database.exec(`ALTER TABLE mixtape_cover_quotes ADD COLUMN reservation_release_reason TEXT`);
   } catch {
     // exists
   }
@@ -679,6 +691,8 @@ export async function bootstrapLibsql(client: Client): Promise<void> {
   await ensureColumn("creators", "metoken_address", "TEXT");
   await ensureColumn("mixtape_cover_quotes", "submitted_prompt", "TEXT");
   await ensureColumn("mixtape_cover_quotes", "submitted_title", "TEXT");
+  await ensureColumn("mixtape_cover_quotes", "reservation_released_at", "INTEGER");
+  await ensureColumn("mixtape_cover_quotes", "reservation_release_reason", "TEXT");
 
   for (const [name, definition] of [
     ["musicbrainz_id", "TEXT"],
