@@ -4,7 +4,7 @@
 import type { Client, ResultSet } from "@libsql/client";
 import { isTransientLibsqlError, type SqliteDb } from "./db";
 
-export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-30-v2-cover";
+export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-30-v3-cover-pilot";
 
 const SCHEMA_META_DDL = `
   CREATE TABLE IF NOT EXISTS _schema_meta (
@@ -440,6 +440,17 @@ export const MIXTAPE_COVER_SCHEMA_DDL = `
     created_at    INTEGER NOT NULL,
     expires_at    INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS mixtape_cover_provider_calls (
+    call_id        TEXT PRIMARY KEY,
+    job_id         TEXT NOT NULL,
+    chain_id       INTEGER NOT NULL,
+    wallet_address TEXT NOT NULL COLLATE NOCASE,
+    model          TEXT NOT NULL,
+    created_at     INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_cover_provider_calls_chain
+    ON mixtape_cover_provider_calls(chain_id, created_at);
 `;
 
 export function bootstrapSqlite(database: SqliteDb): void {
@@ -448,6 +459,7 @@ export function bootstrapSqlite(database: SqliteDb): void {
   database.exec(PLAYLIST_DRAFT_PAYMENTS_DDL);
   database.exec(PARTY_SESSIONS_DDL);
   database.exec(MIXTAPE_COVER_SCHEMA_DDL);
+  database.exec(SCHEMA_META_DDL);
 
   const mixColumns = database.prepare("PRAGMA table_info(mixes)").all() as { name: string }[];
   for (const [name, definition] of [

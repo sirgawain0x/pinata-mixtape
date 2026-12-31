@@ -22,6 +22,12 @@ export type CoverConfigResponse = {
   generatePriceWei: string | null;
   quoteTtlSeconds: number;
   minConfirmations: number;
+  pilotMode?: boolean;
+  pilotMaxPaidJobs?: number | null;
+  pilotPaidJobsUsed?: number;
+  pilotRemainingPaidJobs?: number | null;
+  pilotMaxGeminiCalls?: number | null;
+  pilotGeminiCallsUsed?: number;
 };
 
 export type CoverQuoteResponse = {

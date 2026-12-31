@@ -12,9 +12,17 @@ import {
   BASE_SEPOLIA_CHAIN_ID,
   CoverConfigError,
   assertChainAllowed,
+  assertCoverWalletAllowed,
   getPublicCoverConfig,
+  isCoverPilotMode,
+  isCoverWalletAllowed,
   resolveCoverGroveConfig
 } from "../lib/mixtape-cover/config";
+import { token as CANONICAL_CRTVAI_MAINNET_TOKEN } from "../lib/crtvai";
+import { GET as getConfigRoute } from "../app/api/mixtape-cover/config/route";
+import { POST as postQuoteRoute } from "../app/api/mixtape-cover/quote/route";
+import { POST as postGenerateRoute } from "../app/api/mixtape-cover/generate/route";
+import { GET as getRecoverableRoute } from "../app/api/mixtape-cover/recoverable/route";
 import {
   CoverPendingPaymentError,
   CoverStorageUnavailableError,
@@ -30,14 +38,17 @@ import {
 import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
 import { findMatchingCoverTransferLog, type VerifiableCoverQuote } from "../lib/mixtape-cover/crtvai-verifier";
 import {
+  COVER_EMERGENCY_OFF_META_KEY,
   acquireCoverJobLease,
   claimPaidCoverJob,
   completeCoverJobWithDraft,
   createCoverQuote,
   getCoverDraftForWallet,
+  getCoverPilotUsage,
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
-  recordQuoteSubmittedTx
+  recordQuoteSubmittedTx,
+  setCoverEmergencyOffInDb
 } from "../lib/mixtape-cover/db";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
 import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
@@ -123,6 +134,7 @@ after(async () => {
 });
 
 async function withIsolatedDb(fn: () => Promise<void>): Promise<void> {
+  await sqlRun("DELETE FROM mixtape_cover_provider_calls");
   await sqlRun("DELETE FROM mixtape_cover_drafts");
   await sqlRun("DELETE FROM mixtape_cover_jobs");
   await sqlRun("DELETE FROM mixtape_cover_quotes");
@@ -130,6 +142,7 @@ async function withIsolatedDb(fn: () => Promise<void>): Promise<void> {
   await sqlRun("DELETE FROM playlist_ai_orders");
   await sqlRun("DELETE FROM mix_songs");
   await sqlRun("DELETE FROM mixes");
+  await sqlRun("DELETE FROM _schema_meta WHERE key = ?", [COVER_EMERGENCY_OFF_META_KEY]);
   await sqlRun(
     "INSERT OR IGNORE INTO creators (id, wallet_address) VALUES (1, ?), (2, ?)",
     [WALLET_A.toLowerCase(), WALLET_B.toLowerCase()]
@@ -375,7 +388,14 @@ test("full Sepolia payment -> refresh -> free retry -> refresh -> idempotent Gro
     assert.equal(claim.outcome, "claimed");
     if (claim.outcome !== "claimed") return;
     const jobId = claim.job.job_id;
-    const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };
+    const config = {
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      maxGeminiCalls: null,
+      leaseTtlMs: 200,
+      leaseRenewIntervalMs: 40,
+      geminiTimeoutMs: 2000,
+      draftTtlMs: 60_000
+    };
 
     // First attempt fails with a deterministic provider error (retryable).
     const firstTry = await executeCoverJobGeneration({
@@ -450,7 +470,14 @@ test("renewing leases, fencing tokens, and uncertain timeout cap", async () => {
     assert.equal(claim.outcome, "claimed");
     if (claim.outcome !== "claimed") return;
     const jobId = claim.job.job_id;
-    const config = { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 };
+    const config = {
+      chainId: BASE_SEPOLIA_CHAIN_ID,
+      maxGeminiCalls: null,
+      leaseTtlMs: 200,
+      leaseRenewIntervalMs: 40,
+      geminiTimeoutMs: 2000,
+      draftTtlMs: 60_000
+    };
 
     let providerCalls = 0;
     const imgBase64 = Buffer.from("fake-jpeg").toString("base64");
@@ -953,7 +980,14 @@ test("pre-hash smart-wallet persistence: verifies storage, blocks duplicate subm
     const gen = await executeCoverJobGeneration({
       jobId: claim.job.job_id,
       walletAddress: WALLET_A,
-      config: { leaseTtlMs: 200, leaseRenewIntervalMs: 40, geminiTimeoutMs: 2000, draftTtlMs: 60_000 },
+      config: {
+        chainId: BASE_SEPOLIA_CHAIN_ID,
+        maxGeminiCalls: null,
+        leaseTtlMs: 200,
+        leaseRenewIntervalMs: 40,
+        geminiTimeoutMs: 2000,
+        draftTtlMs: 60_000
+      },
       deps: { generateImpl: async () => ({ base64: Buffer.from("resumed-cover").toString("base64"), mimeType: "image/jpeg" }) }
     });
     assert.equal(gen.ok, true);
@@ -988,5 +1022,283 @@ test("pre-hash smart-wallet persistence: verifies storage, blocks duplicate subm
     });
     assert.equal(failSubmit.outcome, "failed");
     assert.equal(readPendingCoverPayment(failStorage, WALLET_A), null);
+  });
+});
+
+test("private mainnet pilot: fail-closed allowlist, canonical CRTVAI token, 1-cover cap, Gemini spend cap, and instant emergency off switch", async () => {
+  await withIsolatedDb(async () => {
+    process.env.MIXTAPE_COVER_ENABLED = "true";
+    process.env.MIXTAPE_COVER_MAINNET_ENABLED = "true";
+    process.env.MIXTAPE_COVER_CHAIN_ID = String(BASE_MAINNET_CHAIN_ID);
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN = CANONICAL_CRTVAI_MAINNET_TOKEN;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY = TREASURY;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI = "1000000000000000000";
+    process.env.GEMINI_API_KEY = "test-pilot-key";
+    delete process.env.MIXTAPE_COVER_EMERGENCY_OFF;
+    delete process.env.MIXTAPE_COVER_PILOT_MODE;
+    delete process.env.MIXTAPE_COVER_ALLOWED_WALLETS;
+    delete process.env.MIXTAPE_COVER_MAX_PAID_JOBS;
+    delete process.env.MIXTAPE_COVER_MAX_GEMINI_CALLS;
+
+    // 1. Base Mainnet defaults to private pilot mode and fails closed without allowlist.
+    assert.equal(isCoverPilotMode(BASE_MAINNET_CHAIN_ID), true);
+    assert.throws(
+      () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+      (err: unknown) =>
+        err instanceof CoverConfigError && err.status === 503 && err.code === "PILOT_CONFIG_INCOMPLETE"
+    );
+
+    // 2. Rejects invalid allowlist entries and non-canonical mainnet token addresses.
+    process.env.MIXTAPE_COVER_ALLOWED_WALLETS = "not-an-address";
+    assert.throws(
+      () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+      (err: unknown) =>
+        err instanceof CoverConfigError && err.status === 500 && err.code === "PILOT_CONFIG_INVALID"
+    );
+    process.env.MIXTAPE_COVER_ALLOWED_WALLETS = WALLET_A;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN = OTHER_TOKEN;
+    assert.throws(
+      () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+      (err: unknown) =>
+        err instanceof CoverConfigError && err.status === 500 && err.code === "INVALID_PAYMENT_CONFIG"
+    );
+
+    // 3. Valid mainnet pilot config: canonical token + allowlisted wallet only.
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN = CANONICAL_CRTVAI_MAINNET_TOKEN;
+    const mainnetCfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+    assert.equal(mainnetCfg.pilotMode, true);
+    assert.equal(mainnetCfg.maxPaidJobs, 1);
+    assert.equal(mainnetCfg.maxGeminiCalls, 4);
+    assert.equal(isCoverWalletAllowed(WALLET_A, BASE_MAINNET_CHAIN_ID), true);
+    assert.equal(isCoverWalletAllowed(WALLET_B, BASE_MAINNET_CHAIN_ID), false);
+    assert.throws(
+      () => assertCoverWalletAllowed(WALLET_B, BASE_MAINNET_CHAIN_ID),
+      (err: unknown) =>
+        err instanceof CoverConfigError && err.status === 403 && err.code === "COVER_PILOT_RESTRICTED"
+    );
+
+    // Unauthenticated / non-allowlisted GET /config reveals NO token, treasury, or price.
+    const hiddenConfigRes = await getConfigRoute(
+      new Request("https://mixtape.example/app/api/mixtape-cover/config")
+    );
+    const hiddenConfig = (await hiddenConfigRes.json()) as {
+      enabled: boolean;
+      pilotMode?: boolean;
+      tokenAddress: string | null;
+      treasuryAddress: string | null;
+      generatePriceWei: string | null;
+    };
+    assert.equal(hiddenConfig.enabled, false);
+    assert.equal(hiddenConfig.pilotMode, true);
+    assert.equal(hiddenConfig.tokenAddress, null);
+    assert.equal(hiddenConfig.treasuryAddress, null);
+    assert.equal(hiddenConfig.generatePriceWei, null);
+
+    // Allowlisted wallet sees pilot config + remaining budget.
+    const allowedCfg = getPublicCoverConfig({
+      walletAddress: WALLET_A,
+      usage: { paidJobsCount: 0, geminiCallsCount: 0 }
+    });
+    assert.equal(allowedCfg.enabled, true);
+    assert.equal(allowedCfg.mainnetEnabled, true);
+    assert.equal(allowedCfg.pilotMode, true);
+    assert.equal(allowedCfg.pilotMaxPaidJobs, 1);
+    assert.equal(allowedCfg.pilotRemainingPaidJobs, 1);
+    assert.equal(allowedCfg.pilotMaxGeminiCalls, 4);
+
+    // 4. Atomic 1-cover cap: two concurrent distinct txs allow exactly 1 winner.
+    const q1 = await createCoverQuote({
+      creatorId: 1,
+      walletAddress: WALLET_A,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000000000000000000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300
+    });
+    const q2 = await createCoverQuote({
+      creatorId: 1,
+      walletAddress: WALLET_A,
+      chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      treasuryAddress: TREASURY,
+      amountWei: "1000000000000000000",
+      startBlock: 100,
+      createdAtSec: 1000,
+      expiresAtSec: 1300
+    });
+
+    const [c1, c2] = await Promise.all([
+      claimPaidCoverJob({
+        quote: q1,
+        txHash: TX_1,
+        logIndex: 0,
+        blockNumber: 101,
+        blockTimeSec: 1010,
+        prompt: "Pilot cover A",
+        title: "Pilot A",
+        maxRetries: 3,
+        maxUncertainTimeouts: 1,
+        maxPaidJobs: 1
+      }),
+      claimPaidCoverJob({
+        quote: q2,
+        txHash: TX_2,
+        logIndex: 0,
+        blockNumber: 101,
+        blockTimeSec: 1010,
+        prompt: "Pilot cover B",
+        title: "Pilot B",
+        maxRetries: 3,
+        maxUncertainTimeouts: 1,
+        maxPaidJobs: 1
+      })
+    ]);
+    assert.equal([c1, c2].filter((r) => r.outcome === "claimed").length, 1);
+    assert.equal(
+      [c1, c2].filter((r) => r.outcome === "conflict" && r.code === "PILOT_LIMIT_REACHED").length,
+      1
+    );
+    const winningClaim = c1.outcome === "claimed" ? c1 : c2;
+    if (winningClaim.outcome !== "claimed") return;
+    const winningQuote = c1.outcome === "claimed" ? q1 : q2;
+    const winningTx = c1.outcome === "claimed" ? TX_1 : TX_2;
+
+    // Recovering the ALREADY-PAID job still works even though paidJobsCount === maxPaidJobs.
+    const existingRecovery = await claimPaidCoverJob({
+      quote: winningQuote,
+      txHash: winningTx,
+      logIndex: 0,
+      blockNumber: 101,
+      blockTimeSec: 1010,
+      prompt: "Pilot cover recovery",
+      title: "Pilot",
+      maxRetries: 3,
+      maxUncertainTimeouts: 1,
+      maxPaidJobs: 1
+    });
+    assert.equal(existingRecovery.outcome, "existing");
+
+    // 5. Gemini spending limit: cap=2 allows 2 attempts, 3rd stops with GEMINI_SPEND_LIMIT_REACHED without burning retry_count.
+    const pilotRunnerCfg = {
+      chainId: BASE_MAINNET_CHAIN_ID,
+      maxGeminiCalls: 2,
+      leaseTtlMs: 200,
+      leaseRenewIntervalMs: 40,
+      geminiTimeoutMs: 2000,
+      draftTtlMs: 60_000
+    };
+    const r1 = await executeCoverJobGeneration({
+      jobId: winningClaim.job.job_id,
+      walletAddress: WALLET_A,
+      config: pilotRunnerCfg,
+      deps: {
+        generateImpl: async () => {
+          throw new CoverProviderError("Upstream 502", "PROVIDER_ERROR", false);
+        }
+      }
+    });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.job?.retryCount, 1);
+
+    const r2 = await executeCoverJobGeneration({
+      jobId: winningClaim.job.job_id,
+      walletAddress: WALLET_A,
+      config: pilotRunnerCfg,
+      deps: {
+        generateImpl: async () => {
+          throw new CoverProviderError("Upstream 502", "PROVIDER_ERROR", false);
+        }
+      }
+    });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.job?.retryCount, 2);
+
+    const r3 = await executeCoverJobGeneration({
+      jobId: winningClaim.job.job_id,
+      walletAddress: WALLET_A,
+      config: pilotRunnerCfg,
+      deps: {
+        generateImpl: async () => {
+          throw new Error("Must NOT invoke Gemini past spend cap");
+        }
+      }
+    });
+    assert.equal(r3.ok, false);
+    if (!r3.ok) {
+      assert.equal(r3.status, 503);
+      assert.equal(r3.code, "GEMINI_SPEND_LIMIT_REACHED");
+      assert.equal(r3.job?.retryCount, 2, "Budget pause must not penalize retry_count");
+    }
+
+    // Raising budget allows free recovery of the same paid cover + single Grove upload.
+    const usageBefore = await getCoverPilotUsage(BASE_MAINNET_CHAIN_ID);
+    assert.equal(usageBefore.paidJobsCount, 1);
+    assert.equal(usageBefore.geminiCallsCount, 2);
+
+    const r4 = await executeCoverJobGeneration({
+      jobId: winningClaim.job.job_id,
+      walletAddress: WALLET_A,
+      config: { ...pilotRunnerCfg, maxGeminiCalls: 3 },
+      deps: {
+        generateImpl: async () => ({
+          base64: Buffer.from("pilot-cover-ok").toString("base64"),
+          mimeType: "image/jpeg"
+        })
+      }
+    });
+    assert.equal(r4.ok, true);
+
+    // 6. Instant DB emergency off switch blocks all routes and config immediately.
+    await setCoverEmergencyOffInDb(true);
+    const pausedCfgRes = await getConfigRoute(
+      new Request("https://mixtape.example/app/api/mixtape-cover/config")
+    );
+    assert.equal(((await pausedCfgRes.json()) as { enabled: boolean }).enabled, false);
+    for (const [label, res] of [
+      [
+        "quote",
+        await postQuoteRoute(
+          new Request("https://mixtape.example/app/api/mixtape-cover/quote", {
+            method: "POST",
+            body: JSON.stringify({})
+          })
+        )
+      ],
+      [
+        "generate",
+        await postGenerateRoute(
+          new Request("https://mixtape.example/app/api/mixtape-cover/generate", {
+            method: "POST",
+            body: JSON.stringify({})
+          })
+        )
+      ],
+      [
+        "recoverable",
+        await getRecoverableRoute(
+          new Request("https://mixtape.example/app/api/mixtape-cover/recoverable")
+        )
+      ]
+    ] as const) {
+      assert.equal(res.status, 503, `${label} must return 503 when emergency paused`);
+      assert.equal(
+        ((await res.json()) as { code?: string }).code,
+        "COVER_EMERGENCY_STOPPED",
+        `${label} must report COVER_EMERGENCY_STOPPED`
+      );
+    }
+
+    // Env-level emergency off also overrides MIXTAPE_COVER_ENABLED=true.
+    await setCoverEmergencyOffInDb(false);
+    process.env.MIXTAPE_COVER_EMERGENCY_OFF = "true";
+    assert.equal(getPublicCoverConfig({ walletAddress: WALLET_A }).enabled, false);
+    assert.throws(
+      () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+      (err: unknown) =>
+        err instanceof CoverConfigError && err.status === 503 && err.code === "COVER_EMERGENCY_STOPPED"
+    );
   });
 });

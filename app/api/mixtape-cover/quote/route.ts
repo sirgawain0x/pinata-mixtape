@@ -2,13 +2,16 @@ import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
   assertChainAllowed,
-  assertCoverFeatureEnabled,
+  assertCoverWalletAllowed,
   CONFIRMATION_GRACE_SEC,
-  resolveActiveCoverChainId
+  resolveActiveCoverChainId,
+  SUBMITTED_CONFIRMATION_GRACE_SEC
 } from "../../../../lib/mixtape-cover/config";
 import { fetchCoverQuoteChainState } from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
+  assertCoverRuntimeEnabled,
   createCoverQuote,
+  getCoverPilotUsage,
   recordQuoteSubmittedTx
 } from "../../../../lib/mixtape-cover/db";
 import type { CoverQuoteResponse } from "../../../../lib/mixtape-cover/types";
@@ -26,7 +29,7 @@ const submitTxSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
     if (!rateLimitHit(`cover-quote:${auth.creator.id}`, 20, 60_000)) {
       return Response.json(
@@ -42,11 +45,53 @@ export async function POST(request: Request) {
         : resolveActiveCoverChainId();
 
     const config = assertChainAllowed(requestedChainId);
+    assertCoverWalletAllowed(auth.walletAddress, config.chainId);
+
     if (!process.env.GEMINI_API_KEY?.trim()) {
       return Response.json(
         { error: "Cover generation is currently unavailable.", code: "PROVIDER_NOT_CONFIGURED" },
         { status: 503 }
       );
+    }
+
+    if (config.maxPaidJobs != null || config.maxGeminiCalls != null) {
+      const usage = await getCoverPilotUsage(
+        config.chainId,
+        Math.floor(Date.now() / 1000),
+        SUBMITTED_CONFIRMATION_GRACE_SEC
+      );
+      if (config.maxPaidJobs != null && usage.paidJobsCount >= config.maxPaidJobs) {
+        return Response.json(
+          {
+            error:
+              "Pilot limit reached. You can still recover, retry, or save your paid cover free.",
+            code: "PILOT_LIMIT_REACHED"
+          },
+          { status: 409 }
+        );
+      }
+      if (
+        config.maxPaidJobs != null &&
+        usage.paidJobsCount + usage.pendingSubmittedQuotesCount >= config.maxPaidJobs
+      ) {
+        return Response.json(
+          {
+            error:
+              "A cover payment is already pending confirmation. Check pending payment instead of paying again.",
+            code: "PILOT_PAYMENT_PENDING"
+          },
+          { status: 409 }
+        );
+      }
+      if (config.maxGeminiCalls != null && usage.geminiCallsCount >= config.maxGeminiCalls) {
+        return Response.json(
+          {
+            error: "Pilot Gemini spending limit reached. New cover payments are paused.",
+            code: "GEMINI_SPEND_LIMIT_REACHED"
+          },
+          { status: 503 }
+        );
+      }
     }
 
     const chainState = await fetchCoverQuoteChainState(config, auth.walletAddress);
@@ -88,8 +133,9 @@ export async function POST(request: Request) {
 
 export async function PATCH(request: Request) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
+    assertCoverWalletAllowed(auth.walletAddress, resolveActiveCoverChainId());
     if (!rateLimitHit(`cover-quote-tx:${auth.creator.id}`, 30, 60_000)) {
       return Response.json(
         { error: "Please wait a moment.", code: "RATE_LIMITED" },

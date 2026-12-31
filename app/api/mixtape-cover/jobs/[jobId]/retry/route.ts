@@ -2,9 +2,13 @@ import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../../../lib/mixtape-cover/auth";
 import {
   assertChainAllowed,
-  assertCoverFeatureEnabled
+  assertCoverWalletAllowed,
+  resolveActiveCoverChainId
 } from "../../../../../../lib/mixtape-cover/config";
-import { getCoverJobForWallet } from "../../../../../../lib/mixtape-cover/db";
+import {
+  assertCoverRuntimeEnabled,
+  getCoverJobForWallet
+} from "../../../../../../lib/mixtape-cover/db";
 import { executeCoverJobGeneration } from "../../../../../../lib/mixtape-cover/runner";
 import { rateLimitHit } from "../../../../../../lib/rate-limit";
 
@@ -22,8 +26,9 @@ const retrySchema = z.object({
 
 export async function POST(request: Request, context: Context) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
+    assertCoverWalletAllowed(auth.walletAddress, resolveActiveCoverChainId());
     if (!rateLimitHit(`cover-retry:${auth.creator.id}`, 12, 60_000)) {
       return Response.json(
         { error: "Please wait a moment before retrying.", code: "RATE_LIMITED" },
@@ -49,6 +54,7 @@ export async function POST(request: Request, context: Context) {
     }
 
     const config = assertChainAllowed(job.chain_id);
+    assertCoverWalletAllowed(auth.walletAddress, config.chainId);
     const run = await executeCoverJobGeneration({
       jobId: job.job_id,
       walletAddress: auth.walletAddress,

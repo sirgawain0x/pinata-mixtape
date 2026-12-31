@@ -68,6 +68,20 @@ export async function resolveCoverCreator(request: Request): Promise<CoverAuthCo
   return { creator, walletAddress: fallbackAddress };
 }
 
+/**
+ * Attempts to resolve the signed-in cover creator without throwing on missing/invalid auth.
+ * Used by GET /api/mixtape-cover/config so private pilot details are only shown to allowlisted wallets.
+ */
+export async function resolveOptionalCoverCreator(
+  request: Request
+): Promise<CoverAuthContext | null> {
+  try {
+    return await resolveCoverCreator(request);
+  } catch {
+    return null;
+  }
+}
+
 export function errorStatusAndPayload(error: unknown, fallbackMessage = "Server error") {
   const err = error as Error & { status?: number; code?: string };
   const status = typeof err?.status === "number" ? err.status : 500;

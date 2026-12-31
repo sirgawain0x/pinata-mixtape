@@ -5,17 +5,25 @@ import {
   completeCoverJobWithDraft,
   failCoverJob,
   getCoverJobForWallet,
+  isCoverEmergencyOffInDb,
+  releaseCoverJobLeaseWithoutPenalty,
   renewCoverJobLease,
+  reserveGeminiCallBudget,
   toCoverJobSummary
 } from "./db";
-import { CoverProviderError, generateCoverImage, type GeneratedCoverImage } from "./gemini";
+import {
+  CoverProviderError,
+  generateCoverImage,
+  resolveGeminiCoverModel,
+  type GeneratedCoverImage
+} from "./gemini";
 import type { CoverJobSummary } from "./types";
 
 export type CoverRunnerResult =
   | { ok: true; status: 200; job: CoverJobSummary }
   | {
       ok: false;
-      status: 404 | 409 | 422 | 502 | 504;
+      status: 404 | 409 | 422 | 502 | 503 | 504;
       code: string;
       error: string;
       retryable: boolean;
@@ -37,7 +45,7 @@ export async function executeCoverJobGeneration(params: {
   title?: string;
   config: Pick<
     ResolvedCoverChainConfig,
-    "leaseTtlMs" | "leaseRenewIntervalMs" | "geminiTimeoutMs" | "draftTtlMs"
+    "chainId" | "maxGeminiCalls" | "leaseTtlMs" | "leaseRenewIntervalMs" | "geminiTimeoutMs" | "draftTtlMs"
   >;
   deps?: CoverRunnerDeps;
 }): Promise<CoverRunnerResult> {
@@ -100,6 +108,52 @@ export async function executeCoverJobGeneration(params: {
   const leasedJob = acquisition.job;
   const fencingToken = leasedJob.lease_fencing_token;
   const effectivePrompt = (params.prompt?.trim() || leasedJob.prompt).trim();
+
+  if (await isCoverEmergencyOffInDb()) {
+    const released = await releaseCoverJobLeaseWithoutPenalty({
+      jobId: leasedJob.job_id,
+      fencingToken,
+      errorCode: "COVER_EMERGENCY_STOPPED",
+      errorMessage: "Mixtape cover generation is temporarily paused.",
+      nowMs: nowFn()
+    });
+    return {
+      ok: false,
+      status: 503,
+      code: "COVER_EMERGENCY_STOPPED",
+      error: "Mixtape cover generation is temporarily paused. Your payment is preserved for free recovery.",
+      retryable: true,
+      job: released.job ? toCoverJobSummary(released.job, nowFn()) : undefined
+    };
+  }
+
+  const budget = await reserveGeminiCallBudget({
+    chainId: params.config.chainId,
+    jobId: leasedJob.job_id,
+    walletAddress: params.walletAddress,
+    model: resolveGeminiCoverModel(),
+    maxCalls: params.config.maxGeminiCalls,
+    nowMs: nowFn()
+  });
+
+  if (!budget.allowed) {
+    const released = await releaseCoverJobLeaseWithoutPenalty({
+      jobId: leasedJob.job_id,
+      fencingToken,
+      errorCode: "GEMINI_SPEND_LIMIT_REACHED",
+      errorMessage: "Pilot Gemini spending limit reached.",
+      nowMs: nowFn()
+    });
+    return {
+      ok: false,
+      status: 503,
+      code: "GEMINI_SPEND_LIMIT_REACHED",
+      error:
+        "Pilot Gemini spending limit reached. Your payment is preserved and can be recovered once the limit is raised.",
+      retryable: true,
+      job: released.job ? toCoverJobSummary(released.job, nowFn()) : undefined
+    };
+  }
 
   const abortController = new AbortController();
   let renewalLost = false;

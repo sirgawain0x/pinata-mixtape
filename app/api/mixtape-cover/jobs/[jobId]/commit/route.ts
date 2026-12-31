@@ -1,9 +1,13 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../../../lib/mixtape-cover/auth";
 import {
   assertChainAllowed,
-  assertCoverFeatureEnabled
+  assertCoverWalletAllowed,
+  resolveActiveCoverChainId
 } from "../../../../../../lib/mixtape-cover/config";
-import { getCoverJobForWallet } from "../../../../../../lib/mixtape-cover/db";
+import {
+  assertCoverRuntimeEnabled,
+  getCoverJobForWallet
+} from "../../../../../../lib/mixtape-cover/db";
 import { commitCoverJobToGrove } from "../../../../../../lib/mixtape-cover/grove-commit";
 import { rateLimitHit } from "../../../../../../lib/rate-limit";
 
@@ -16,8 +20,9 @@ type Context = {
 
 export async function POST(request: Request, context: Context) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
+    assertCoverWalletAllowed(auth.walletAddress, resolveActiveCoverChainId());
     if (!rateLimitHit(`cover-commit:${auth.creator.id}`, 12, 60_000)) {
       return Response.json(
         { error: "Please wait a moment before saving again.", code: "RATE_LIMITED" },
@@ -35,6 +40,7 @@ export async function POST(request: Request, context: Context) {
     }
 
     const config = assertChainAllowed(job.chain_id);
+    assertCoverWalletAllowed(auth.walletAddress, config.chainId);
     const outcome = await commitCoverJobToGrove({
       jobId: job.job_id,
       walletAddress: auth.walletAddress,

@@ -3,10 +3,12 @@ import { z } from "zod";
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
   assertChainAllowed,
-  assertCoverFeatureEnabled
+  assertCoverWalletAllowed,
+  resolveActiveCoverChainId
 } from "../../../../lib/mixtape-cover/config";
 import { verifyOnChainCoverPayment } from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
+  assertCoverRuntimeEnabled,
   claimPaidCoverJob,
   getCoverQuoteForWallet
 } from "../../../../lib/mixtape-cover/db";
@@ -25,8 +27,9 @@ const generateSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    assertCoverFeatureEnabled();
+    await assertCoverRuntimeEnabled();
     const auth = await resolveCoverCreator(request);
+    assertCoverWalletAllowed(auth.walletAddress, resolveActiveCoverChainId());
     if (!rateLimitHit(`cover-generate:${auth.creator.id}`, 15, 60_000)) {
       return Response.json(
         { error: "Please wait a moment before trying again.", code: "RATE_LIMITED" },
@@ -54,6 +57,7 @@ export async function POST(request: Request) {
     }
 
     const config = assertChainAllowed(quote.chain_id);
+    assertCoverWalletAllowed(auth.walletAddress, config.chainId);
     const verification = await verifyOnChainCoverPayment(
       config,
       quote,
@@ -85,7 +89,8 @@ export async function POST(request: Request) {
       prompt: parsed.data.prompt,
       title: parsed.data.title,
       maxRetries: config.maxRetries,
-      maxUncertainTimeouts: config.maxUncertainTimeouts
+      maxUncertainTimeouts: config.maxUncertainTimeouts,
+      maxPaidJobs: config.maxPaidJobs
     });
 
     if (claim.outcome === "conflict") {
