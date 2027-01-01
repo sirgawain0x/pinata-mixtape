@@ -9,6 +9,8 @@ export type CoverJobStatus =
 
 export type CoverCommitStatus = "none" | "committing" | "committed";
 
+export type CoverPricingMode = "dynamic_usdc" | "fixed_wei";
+
 export type CoverConfigResponse = {
   enabled: boolean;
   reason?: string;
@@ -19,6 +21,8 @@ export type CoverConfigResponse = {
   tokenSymbol: string;
   tokenDecimals: number;
   treasuryAddress: `0x${string}` | null;
+  pricingMode?: CoverPricingMode;
+  priceUsdcMicros?: number | null;
   generatePriceWei: string | null;
   quoteTtlSeconds: number;
   minConfirmations: number;
@@ -37,6 +41,8 @@ export type CoverQuoteResponse = {
   tokenAddress: `0x${string}`;
   treasuryAddress: `0x${string}`;
   action: CoverAction;
+  pricingMode?: CoverPricingMode;
+  priceUsdcMicros?: number | null;
   amountWei: string;
   balanceWei: string;
   startBlock: number;

@@ -9,7 +9,17 @@ import {
   type Hex,
   type TransactionReceipt
 } from "viem";
-import type { ResolvedCoverChainConfig } from "./config";
+import {
+  curveAbi,
+  diamond,
+  token as CANONICAL_CRTVAI_MAINNET_TOKEN,
+  usdc,
+  vault
+} from "../crtvai";
+import { METOKENS_ABI } from "../metokens";
+import { BASE_MAINNET_CHAIN_ID, type ResolvedCoverChainConfig } from "./config";
+
+export const MAX_QUOTE_BLOCK_STALENESS_SEC = 45;
 
 export type VerifiableCoverQuote = {
   quote_id: string;
@@ -179,11 +189,97 @@ export function createCoverPublicClient(config: ResolvedCoverChainConfig) {
   });
 }
 
+export type MinimalQuoteRpcClient = {
+  getChainId: () => Promise<number>;
+  getBlock: () => Promise<{ number: bigint; timestamp: bigint }>;
+  readContract: (args: {
+    address: Address;
+    abi: typeof erc20Abi;
+    functionName: "balanceOf";
+    args: readonly [Address];
+  }) => Promise<bigint>;
+  multicall: <T extends readonly unknown[]>(args: {
+    allowFailure: false;
+    contracts: readonly unknown[];
+  }) => Promise<T>;
+};
+
+function validateHubAndCurveQuote(
+  amountWei: bigint,
+  hub: { active: boolean; vault: string; asset: string }
+): bigint {
+  if (
+    !hub.active ||
+    hub.vault.toLowerCase() !== vault.toLowerCase() ||
+    hub.asset.toLowerCase() !== usdc.toLowerCase()
+  ) {
+    throw Object.assign(new Error("CRTVAI bonding-curve hub mismatch."), {
+      status: 503,
+      code: "HUB_MISMATCH"
+    });
+  }
+  if (amountWei <= BigInt(0)) {
+    throw Object.assign(new Error("Invalid CRTVAI bonding-curve quote."), {
+      status: 503,
+      code: "INVALID_CURVE_QUOTE"
+    });
+  }
+  return amountWei;
+}
+
+export async function fetchLiveDynamicCoverPriceWei(
+  config: ResolvedCoverChainConfig,
+  clientOverride?: MinimalQuoteRpcClient
+): Promise<bigint | null> {
+  if (
+    config.pricingMode !== "dynamic_usdc" ||
+    config.chainId !== BASE_MAINNET_CHAIN_ID ||
+    !config.priceUsdcMicros
+  ) {
+    return config.generatePriceWei;
+  }
+
+  const client =
+    clientOverride ?? (createCoverPublicClient(config) as unknown as MinimalQuoteRpcClient);
+  const rpcChainId = await client.getChainId();
+  if (rpcChainId !== BASE_MAINNET_CHAIN_ID) {
+    throw Object.assign(
+      new Error(`RPC chain mismatch: expected ${BASE_MAINNET_CHAIN_ID}, got ${rpcChainId}.`),
+      { status: 503, code: "RPC_CHAIN_MISMATCH" }
+    );
+  }
+
+  const [amountWei, hub] = await client.multicall<
+    [bigint, { active: boolean; vault: string; asset: string }]
+  >({
+    allowFailure: false,
+    contracts: [
+      {
+        address: diamond,
+        abi: curveAbi,
+        functionName: "calculateMeTokensMinted",
+        args: [CANONICAL_CRTVAI_MAINNET_TOKEN, BigInt(config.priceUsdcMicros)]
+      },
+      {
+        address: diamond,
+        abi: METOKENS_ABI,
+        functionName: "getHubInfo",
+        args: [BigInt(2)]
+      }
+    ]
+  });
+
+  return validateHubAndCurveQuote(amountWei, hub);
+}
+
 export async function fetchCoverQuoteChainState(
   config: ResolvedCoverChainConfig,
-  walletAddress: Address
-): Promise<{ blockNumber: number; blockTimestampSec: number; balanceWei: bigint }> {
-  const client = createCoverPublicClient(config);
+  walletAddress: Address,
+  options?: { clientOverride?: MinimalQuoteRpcClient; nowSec?: number }
+): Promise<{ blockNumber: number; blockTimestampSec: number; balanceWei: bigint; amountWei: bigint }> {
+  const client =
+    options?.clientOverride ??
+    (createCoverPublicClient(config) as unknown as MinimalQuoteRpcClient);
   const rpcChainId = await client.getChainId();
   if (rpcChainId !== config.chainId) {
     throw Object.assign(
@@ -191,6 +287,64 @@ export async function fetchCoverQuoteChainState(
       { status: 503, code: "RPC_CHAIN_MISMATCH" }
     );
   }
+
+  if (config.pricingMode === "dynamic_usdc") {
+    if (config.chainId !== BASE_MAINNET_CHAIN_ID || config.priceUsdcMicros == null) {
+      throw Object.assign(new Error("Invalid dynamic pricing configuration."), {
+        status: 500,
+        code: "INVALID_PAYMENT_CONFIG"
+      });
+    }
+    const block = await client.getBlock();
+    const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - Number(block.timestamp)) > MAX_QUOTE_BLOCK_STALENESS_SEC) {
+      throw Object.assign(new Error("Base RPC returned a stale block while quoting CRTVAI."), {
+        status: 503,
+        code: "STALE_RPC"
+      });
+    }
+
+    const [amountWei, balanceWei, hub] = await client.multicall<
+      [bigint, bigint, { active: boolean; vault: string; asset: string }]
+    >({
+      allowFailure: false,
+      contracts: [
+        {
+          address: diamond,
+          abi: curveAbi,
+          functionName: "calculateMeTokensMinted",
+          args: [CANONICAL_CRTVAI_MAINNET_TOKEN, BigInt(config.priceUsdcMicros)]
+        },
+        {
+          address: getAddress(config.tokenAddress),
+          abi: erc20Abi,
+          functionName: "balanceOf",
+          args: [getAddress(walletAddress)]
+        },
+        {
+          address: diamond,
+          abi: METOKENS_ABI,
+          functionName: "getHubInfo",
+          args: [BigInt(2)]
+        }
+      ]
+    });
+
+    return {
+      blockNumber: Number(block.number),
+      blockTimestampSec: Number(block.timestamp),
+      balanceWei,
+      amountWei: validateHubAndCurveQuote(amountWei, hub)
+    };
+  }
+
+  if (config.generatePriceWei == null || config.generatePriceWei <= BigInt(0)) {
+    throw Object.assign(new Error("Cover price is not configured."), {
+      status: 503,
+      code: "MAINNET_CONFIG_INCOMPLETE"
+    });
+  }
+
   const [block, balanceWei] = await Promise.all([
     client.getBlock(),
     client.readContract({
@@ -203,7 +357,8 @@ export async function fetchCoverQuoteChainState(
   return {
     blockNumber: Number(block.number),
     blockTimestampSec: Number(block.timestamp),
-    balanceWei
+    balanceWei,
+    amountWei: config.generatePriceWei
   };
 }
 

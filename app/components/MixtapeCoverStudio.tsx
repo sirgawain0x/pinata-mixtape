@@ -60,6 +60,19 @@ function formatToken(wei: string, decimals: number): string {
   }
 }
 
+function formatDisplayToken(wei: string, decimals: number): string {
+  const full = formatToken(wei, decimals);
+  const [whole, frac] = full.split(".");
+  if (!frac) return whole;
+  const trimmed = frac.slice(0, 6).replace(/0+$/, "");
+  return trimmed ? `${whole}.${trimmed}` : whole;
+}
+
+function formatUsdFromMicros(micros: number): string {
+  const dollars = micros / 1_000_000;
+  return `$${dollars.toFixed(dollars < 0.01 ? 4 : 2)}`;
+}
+
 function resolveDisplayCover(uri?: string | null): string | null {
   const trimmed = uri?.trim();
   if (!trimmed) return null;
@@ -408,7 +421,7 @@ export default function MixtapeCoverStudio({
       setErrorMessage("Describe the cover you want to generate (at least 3 characters).");
       return;
     }
-    if (!config?.enabled || !config.generatePriceWei) {
+    if (!config?.enabled || (!config.generatePriceWei && !config.priceUsdcMicros)) {
       setErrorMessage(config?.reason || "Cover generation is currently unavailable.");
       return;
     }
@@ -690,10 +703,24 @@ export default function MixtapeCoverStudio({
     }
   }, [activeJob, authHeaders, loadConfig, loadRecoverable, onUseCover]);
 
-  const priceLabel =
-    config?.generatePriceWei
+  const usdLabel =
+    config?.pricingMode === "dynamic_usdc" && config.priceUsdcMicros
+      ? formatUsdFromMicros(config.priceUsdcMicros)
+      : null;
+
+  const priceLabel = usdLabel
+    ? config?.generatePriceWei
+      ? `${usdLabel} (~${formatDisplayToken(config.generatePriceWei, config.tokenDecimals)} ${config.tokenSymbol})`
+      : `${usdLabel} in ${config?.tokenSymbol || "CRTVAI"}`
+    : config?.generatePriceWei
       ? `${formatToken(config.generatePriceWei, config.tokenDecimals)} ${config.tokenSymbol}`
       : null;
+
+  const generateCtaLabel = usdLabel
+    ? `Generate Cover (${usdLabel} in ${config?.tokenSymbol || "CRTVAI"})`
+    : priceLabel
+      ? `Generate Cover (${priceLabel})`
+      : "Generate Cover";
 
   const pilotCapReached =
     config?.pilotRemainingPaidJobs === 0 && !pendingPayment;
@@ -868,9 +895,7 @@ export default function MixtapeCoverStudio({
                 ? loadingLabel
                 : pilotCapReached
                   ? "Pilot limit reached (recover free)"
-                  : priceLabel
-                    ? `Generate Cover (${priceLabel})`
-                    : "Generate Cover"}
+                  : generateCtaLabel}
             </button>
           )}
 

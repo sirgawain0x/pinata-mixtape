@@ -11,6 +11,7 @@ import {
   BASE_MAINNET_CHAIN_ID,
   BASE_SEPOLIA_CHAIN_ID,
   CoverConfigError,
+  DEFAULT_MAINNET_PRICE_USDC_MICROS,
   assertChainAllowed,
   assertCoverWalletAllowed,
   getPublicCoverConfig,
@@ -18,7 +19,7 @@ import {
   isCoverWalletAllowed,
   resolveCoverGroveConfig
 } from "../lib/mixtape-cover/config";
-import { token as CANONICAL_CRTVAI_MAINNET_TOKEN } from "../lib/crtvai";
+import { token as CANONICAL_CRTVAI_MAINNET_TOKEN, usdc as BASE_USDC, vault as METOKENS_VAULT } from "../lib/crtvai";
 import { GET as getConfigRoute } from "../app/api/mixtape-cover/config/route";
 import { POST as postQuoteRoute } from "../app/api/mixtape-cover/quote/route";
 import { POST as postGenerateRoute } from "../app/api/mixtape-cover/generate/route";
@@ -37,7 +38,13 @@ import {
   type SmartWalletCallsClient
 } from "../lib/mixtape-cover/client-flow";
 import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
-import { findMatchingCoverTransferLog, type VerifiableCoverQuote } from "../lib/mixtape-cover/crtvai-verifier";
+import {
+  fetchCoverQuoteChainState,
+  fetchLiveDynamicCoverPriceWei,
+  findMatchingCoverTransferLog,
+  type MinimalQuoteRpcClient,
+  type VerifiableCoverQuote
+} from "../lib/mixtape-cover/crtvai-verifier";
 import {
   COVER_EMERGENCY_OFF_META_KEY,
   acquireCoverJobLease,
@@ -1771,4 +1778,159 @@ test("Gemini cover provider defaults to gemini-3.1-flash-lite-image on :generate
     "https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict"
   );
   assert.deepEqual(imagenRes, { base64: "aW1hZ2Vu", mimeType: "image/jpeg" });
+});
+
+test("dynamic USDC-denominated CRTVAI pricing: config resolution, bonding-curve quote checks, and unauth leakage protection", async () => {
+  await withIsolatedDb(async () => {
+    process.env.MIXTAPE_COVER_ENABLED = "true";
+    process.env.MIXTAPE_COVER_MAINNET_ENABLED = "true";
+    process.env.MIXTAPE_COVER_CHAIN_ID = String(BASE_MAINNET_CHAIN_ID);
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN = CANONICAL_CRTVAI_MAINNET_TOKEN;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY = TREASURY;
+    process.env.MIXTAPE_COVER_ALLOWED_WALLETS = WALLET_A;
+    process.env.GEMINI_API_KEY = "test-dynamic-key";
+    delete process.env.MIXTAPE_COVER_EMERGENCY_OFF;
+    delete process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS;
+    delete process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI;
+
+    // 1. Default when neither price env var is set -> dynamic_usdc @ 50_000 micro-USDC ($0.05).
+    const defaultCfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+    assert.equal(defaultCfg.pricingMode, "dynamic_usdc");
+    assert.equal(defaultCfg.priceUsdcMicros, DEFAULT_MAINNET_PRICE_USDC_MICROS);
+    assert.equal(defaultCfg.generatePriceWei, null);
+
+    // 2. Explicit PRICE_USDC_MICROS overrides static PRICE_WEI.
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS = "100000";
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI = "999";
+    const overrideCfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+    assert.equal(overrideCfg.pricingMode, "dynamic_usdc");
+    assert.equal(overrideCfg.priceUsdcMicros, 100_000);
+    assert.equal(overrideCfg.generatePriceWei, null);
+
+    // 3. Invalid or oversized PRICE_USDC_MICROS fails closed.
+    for (const bad of ["0", "-50", "50.5", "abc", "100000001"]) {
+      process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS = bad;
+      assert.throws(
+        () => assertChainAllowed(BASE_MAINNET_CHAIN_ID),
+        (err: unknown) =>
+          err instanceof CoverConfigError && err.status === 500 && err.code === "INVALID_PAYMENT_CONFIG",
+        `should reject bad PRICE_USDC_MICROS=${bad}`
+      );
+    }
+
+    // 4. Static PRICE_WEI fallback still works when PRICE_USDC_MICROS is unset.
+    delete process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI = "6127243936837653";
+    const staticCfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+    assert.equal(staticCfg.pricingMode, "fixed_wei");
+    assert.equal(staticCfg.priceUsdcMicros, null);
+    assert.equal(staticCfg.generatePriceWei, BigInt("6127243936837653"));
+
+    // 5. Unauthenticated GET /config hides priceUsdcMicros and generatePriceWei in dynamic mode.
+    delete process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS = "50000";
+    const unauthRes = await getConfigRoute(
+      new Request("https://mixtape.example/app/api/mixtape-cover/config")
+    );
+    const unauthBody = (await unauthRes.json()) as {
+      enabled: boolean;
+      pilotMode?: boolean;
+      priceUsdcMicros: number | null;
+      generatePriceWei: string | null;
+    };
+    assert.equal(unauthBody.enabled, false);
+    assert.equal(unauthBody.pilotMode, true);
+    assert.equal(unauthBody.priceUsdcMicros, null);
+    assert.equal(unauthBody.generatePriceWei, null);
+
+    // 6. fetchCoverQuoteChainState & fetchLiveDynamicCoverPriceWei happy path + error checks.
+    const validHub = { active: true, vault: METOKENS_VAULT, asset: BASE_USDC };
+    const makeMockClient = (opts: {
+      chainId?: number;
+      blockTimestamp?: bigint;
+      amountWei?: bigint;
+      balanceWei?: bigint;
+      hub?: { active: boolean; vault: string; asset: string };
+    }): MinimalQuoteRpcClient => ({
+      getChainId: async () => opts.chainId ?? BASE_MAINNET_CHAIN_ID,
+      getBlock: async () => ({
+        number: BigInt(25_000_000),
+        timestamp: opts.blockTimestamp ?? BigInt(1_700_000_000)
+      }),
+      readContract: async () => opts.balanceWei ?? BigInt(0),
+      multicall: async <T extends readonly unknown[]>(args: {
+        allowFailure: false;
+        contracts: readonly unknown[];
+      }) => {
+        if (args.contracts.length === 2) {
+          return [opts.amountWei ?? BigInt("6127243936837653"), opts.hub ?? validHub] as unknown as T;
+        }
+        return [
+          opts.amountWei ?? BigInt("6127243936837653"),
+          opts.balanceWei ?? BigInt("1000000000000000000"),
+          opts.hub ?? validHub
+        ] as unknown as T;
+      }
+    });
+
+    const dynamicCfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+    const livePrice = await fetchLiveDynamicCoverPriceWei(dynamicCfg, makeMockClient({}));
+    assert.equal(livePrice, BigInt("6127243936837653"));
+
+    const chainState = await fetchCoverQuoteChainState(dynamicCfg, WALLET_A, {
+      clientOverride: makeMockClient({}),
+      nowSec: 1_700_000_005
+    });
+    assert.equal(chainState.blockNumber, 25_000_000);
+    assert.equal(chainState.blockTimestampSec, 1_700_000_000);
+    assert.equal(chainState.amountWei, BigInt("6127243936837653"));
+    assert.equal(chainState.balanceWei, BigInt("1000000000000000000"));
+
+    // Allowlisted public config exposes pricingMode, priceUsdcMicros, and live dynamicPriceWei.
+    const allowedCfg = getPublicCoverConfig({
+      walletAddress: WALLET_A,
+      dynamicPriceWei: livePrice
+    });
+    assert.equal(allowedCfg.enabled, true);
+    assert.equal(allowedCfg.pricingMode, "dynamic_usdc");
+    assert.equal(allowedCfg.priceUsdcMicros, 50_000);
+    assert.equal(allowedCfg.generatePriceWei, "6127243936837653");
+
+    // Stale RPC block rejected.
+    await assert.rejects(
+      fetchCoverQuoteChainState(dynamicCfg, WALLET_A, {
+        clientOverride: makeMockClient({ blockTimestamp: BigInt(1_699_999_900) }),
+        nowSec: 1_700_000_000
+      }),
+      (err: unknown) => (err as { code?: string }).code === "STALE_RPC"
+    );
+
+    // Inactive / wrong-vault / wrong-asset hub rejected.
+    for (const badHub of [
+      { active: false, vault: METOKENS_VAULT, asset: BASE_USDC },
+      { active: true, vault: OTHER_TOKEN, asset: BASE_USDC },
+      { active: true, vault: METOKENS_VAULT, asset: OTHER_TOKEN }
+    ]) {
+      await assert.rejects(
+        fetchLiveDynamicCoverPriceWei(dynamicCfg, makeMockClient({ hub: badHub })),
+        (err: unknown) => (err as { code?: string }).code === "HUB_MISMATCH"
+      );
+      await assert.rejects(
+        fetchCoverQuoteChainState(dynamicCfg, WALLET_A, {
+          clientOverride: makeMockClient({ hub: badHub }),
+          nowSec: 1_700_000_000
+        }),
+        (err: unknown) => (err as { code?: string }).code === "HUB_MISMATCH"
+      );
+    }
+
+    // Zero quote rejected.
+    await assert.rejects(
+      fetchCoverQuoteChainState(dynamicCfg, WALLET_A, {
+        clientOverride: makeMockClient({ amountWei: BigInt(0) }),
+        nowSec: 1_700_000_000
+      }),
+      (err: unknown) => (err as { code?: string }).code === "INVALID_CURVE_QUOTE"
+    );
+  });
 });

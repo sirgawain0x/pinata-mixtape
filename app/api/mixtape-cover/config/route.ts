@@ -1,5 +1,6 @@
 import { resolveOptionalCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
+  assertChainAllowed,
   getPublicCoverConfig,
   isCoverEmergencyOffEnv,
   isCoverFeatureEnabled,
@@ -8,6 +9,7 @@ import {
   parseAllowedCoverWallets,
   resolveActiveCoverChainId
 } from "../../../../lib/mixtape-cover/config";
+import { fetchLiveDynamicCoverPriceWei } from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
   getCoverPilotUsage,
   isCoverEmergencyOffInDb
@@ -75,8 +77,18 @@ export async function GET(request: Request) {
     usage = undefined;
   }
 
+  let dynamicPriceWei: bigint | null = null;
+  try {
+    const resolved = assertChainAllowed(targetChainId);
+    if (resolved.pricingMode === "dynamic_usdc") {
+      dynamicPriceWei = await fetchLiveDynamicCoverPriceWei(resolved).catch(() => null);
+    }
+  } catch {
+    dynamicPriceWei = null;
+  }
+
   return Response.json(
-    getPublicCoverConfig({ walletAddress, usage }),
+    getPublicCoverConfig({ walletAddress, usage, dynamicPriceWei }),
     { headers: { "Cache-Control": "no-store" } }
   );
 }
