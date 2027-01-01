@@ -53,7 +53,12 @@ import {
   reserveAndCreateCoverQuote,
   setCoverEmergencyOffInDb
 } from "../lib/mixtape-cover/db";
-import { CoverProviderError } from "../lib/mixtape-cover/gemini";
+import {
+  CoverProviderError,
+  DEFAULT_GEMINI_COVER_MODEL,
+  generateCoverImage,
+  resolveGeminiCoverModel
+} from "../lib/mixtape-cover/gemini";
 import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
 import { executeCoverJobGeneration } from "../lib/mixtape-cover/runner";
 import { createMix, updateMix } from "../lib/mixtapes";
@@ -1651,4 +1656,119 @@ test("smart-wallet falls back to self-funded ETH only on unambiguous pre-signing
   );
   assert.equal(networkFallbackCreated, 0);
   assert.equal(readPendingCoverPayment(storage2, WALLET_A)?.stage, "initiating");
+});
+
+test("Gemini cover provider defaults to gemini-3.1-flash-lite-image on :generateContent and handles safety/missing-part responses", async () => {
+  delete process.env.GEMINI_COVER_MODEL;
+  process.env.GEMINI_API_KEY = "test-server-key";
+
+  assert.equal(DEFAULT_GEMINI_COVER_MODEL, "gemini-3.1-flash-lite-image");
+  assert.equal(resolveGeminiCoverModel(), "gemini-3.1-flash-lite-image");
+
+  // 1. Sends :generateContent request with x-goog-api-key and decodes inlineData (image/png).
+  let capturedUrl = "";
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> | null = null;
+  const pngRes = await generateCoverImage("90s boom bap street collage", {
+    fetchImpl: async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [
+                  { text: "Generated cover" },
+                  { inlineData: { mimeType: "image/png", data: "cG5nLWJ5dGVz" } }
+                ]
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+  });
+  assert.equal(
+    capturedUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-image:generateContent"
+  );
+  assert.equal(capturedHeaders["x-goog-api-key"], "test-server-key");
+  assert.deepEqual(capturedBody, {
+    contents: [{ parts: [{ text: "90s boom bap street collage" }] }],
+    generationConfig: {
+      responseModalities: ["IMAGE"],
+      imageConfig: { aspectRatio: "1:1" }
+    }
+  });
+  assert.deepEqual(pngRes, { base64: "cG5nLWJ5dGVz", mimeType: "image/png" });
+
+  // 2. Decodes snake_case inline_data (image/jpeg).
+  const jpegRes = await generateCoverImage("Synthwave sunset grid", {
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inline_data: { mime_type: "image/jpeg", data: "anBlZy1ieXRlcw==" } }]
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+  });
+  assert.deepEqual(jpegRes, { base64: "anBlZy1ieXRlcw==", mimeType: "image/jpeg" });
+
+  // 3. Throws SAFETY_BLOCKED on promptFeedback.blockReason.
+  await assert.rejects(
+    generateCoverImage("blocked prompt", {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ promptFeedback: { blockReason: "SAFETY" } }), { status: 200 })
+    }),
+    (err: unknown) => err instanceof CoverProviderError && err.code === "SAFETY_BLOCKED" && !err.isUncertainTimeout
+  );
+
+  // 4. Throws SAFETY_BLOCKED on candidate finishReason === "SAFETY".
+  await assert.rejects(
+    generateCoverImage("filtered candidate", {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ candidates: [{ finishReason: "SAFETY" }] }), { status: 200 })
+    }),
+    (err: unknown) => err instanceof CoverProviderError && err.code === "SAFETY_BLOCKED" && !err.isUncertainTimeout
+  );
+
+  // 5. Throws SAFETY_BLOCKED when no image part is returned.
+  await assert.rejects(
+    generateCoverImage("text only response", {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: "Sorry, no image." }] } }] }),
+          { status: 200 }
+        )
+    }),
+    (err: unknown) => err instanceof CoverProviderError && err.code === "SAFETY_BLOCKED" && !err.isUncertainTimeout
+  );
+
+  // 6. Legacy imagen-* override keeps using :predict.
+  process.env.GEMINI_COVER_MODEL = "imagen-4.0-generate-001";
+  let imagenUrl = "";
+  const imagenRes = await generateCoverImage("legacy model test", {
+    fetchImpl: async (input) => {
+      imagenUrl = String(input);
+      return new Response(
+        JSON.stringify({ predictions: [{ bytesBase64Encoded: "aW1hZ2Vu", mimeType: "image/jpeg" }] }),
+        { status: 200 }
+      );
+    }
+  });
+  assert.equal(
+    imagenUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict"
+  );
+  assert.deepEqual(imagenRes, { base64: "aW1hZ2Vu", mimeType: "image/jpeg" });
 });

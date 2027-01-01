@@ -43,12 +43,29 @@ function isTimeoutError(error: unknown): boolean {
   );
 }
 
+export const DEFAULT_GEMINI_COVER_MODEL = "gemini-3.1-flash-lite-image";
+
 export function resolveGeminiCoverModel(): string {
-  return process.env.GEMINI_COVER_MODEL?.trim() || "imagen-4.0-generate-001";
+  return process.env.GEMINI_COVER_MODEL?.trim() || DEFAULT_GEMINI_COVER_MODEL;
 }
 
+type GeminiGenerateContentPart = {
+  inlineData?: { data?: string; mimeType?: string };
+  inline_data?: { data?: string; mime_type?: string };
+};
+
+type GeminiGenerateContentResponse = {
+  promptFeedback?: { blockReason?: string };
+  candidates?: Array<{
+    finishReason?: string;
+    content?: { parts?: GeminiGenerateContentPart[] };
+  }>;
+};
+
 /**
- * Server-only Imagen REST call using GEMINI_API_KEY.
+ * Server-only Gemini/Imagen REST call using GEMINI_API_KEY.
+ * Defaults to `gemini-3.1-flash-lite-image` via `:generateContent`, keeping
+ * legacy `:predict` support when `GEMINI_COVER_MODEL` is set to an `imagen-*` model.
  * Credentials are passed solely via the `x-goog-api-key` header and never bundled to the client.
  */
 export async function generateCoverImage(
@@ -74,7 +91,25 @@ export async function generateCoverImage(
   }
 
   const model = resolveGeminiCoverModel();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:predict`;
+  const isImagen = model.toLowerCase().startsWith("imagen-");
+  const action = isImagen ? "predict" : "generateContent";
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`;
+  const requestBody = isImagen
+    ? {
+        instances: [{ prompt: trimmedPrompt }],
+        parameters: {
+          sampleCount: 1,
+          aspectRatio: "1:1",
+          outputOptions: { mimeType: "image/jpeg" }
+        }
+      }
+    : {
+        contents: [{ parts: [{ text: trimmedPrompt }] }],
+        generationConfig: {
+          responseModalities: ["IMAGE"],
+          imageConfig: { aspectRatio: "1:1" }
+        }
+      };
   const fetchFn = options?.fetchImpl ?? fetch;
 
   let response: Response;
@@ -85,14 +120,7 @@ export async function generateCoverImage(
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey
       },
-      body: JSON.stringify({
-        instances: [{ prompt: trimmedPrompt }],
-        parameters: {
-          sampleCount: 1,
-          aspectRatio: "1:1",
-          outputOptions: { mimeType: "image/jpeg" }
-        }
-      }),
+      body: JSON.stringify(requestBody),
       signal: options?.signal,
       cache: "no-store"
     });
@@ -137,12 +165,41 @@ export async function generateCoverImage(
     );
   }
 
-  const data = (await response.json().catch(() => null)) as {
-    predictions?: Array<{ bytesBase64Encoded?: string; mimeType?: string }>;
-  } | null;
+  if (isImagen) {
+    const data = (await response.json().catch(() => null)) as {
+      predictions?: Array<{ bytesBase64Encoded?: string; mimeType?: string }>;
+    } | null;
 
-  const prediction = data?.predictions?.[0];
-  if (!prediction?.bytesBase64Encoded) {
+    const prediction = data?.predictions?.[0];
+    if (!prediction?.bytesBase64Encoded) {
+      throw new CoverProviderError(
+        "No image was returned (it may have been filtered). Try a different prompt.",
+        "SAFETY_BLOCKED",
+        false
+      );
+    }
+
+    return {
+      base64: prediction.bytesBase64Encoded,
+      mimeType: normalizeImageMime(prediction.mimeType)
+    };
+  }
+
+  const data = (await response.json().catch(() => null)) as GeminiGenerateContentResponse | null;
+  const candidate = data?.candidates?.[0];
+  if (data?.promptFeedback?.blockReason || candidate?.finishReason === "SAFETY") {
+    throw new CoverProviderError(
+      "Prompt was blocked by the image generator's safety filters. Try adjusting your description.",
+      "SAFETY_BLOCKED",
+      false
+    );
+  }
+
+  const parts = candidate?.content?.parts ?? [];
+  const imagePart = parts.find((part) => part.inlineData?.data || part.inline_data?.data);
+  const base64 = imagePart?.inlineData?.data ?? imagePart?.inline_data?.data;
+  const rawMime = imagePart?.inlineData?.mimeType ?? imagePart?.inline_data?.mime_type;
+  if (!base64) {
     throw new CoverProviderError(
       "No image was returned (it may have been filtered). Try a different prompt.",
       "SAFETY_BLOCKED",
@@ -151,7 +208,7 @@ export async function generateCoverImage(
   }
 
   return {
-    base64: prediction.bytesBase64Encoded,
-    mimeType: normalizeImageMime(prediction.mimeType)
+    base64,
+    mimeType: normalizeImageMime(rawMime)
   };
 }
