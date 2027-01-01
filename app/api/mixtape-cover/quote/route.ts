@@ -3,16 +3,21 @@ import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixt
 import {
   assertChainAllowed,
   assertCoverWalletAllowed,
-  CONFIRMATION_GRACE_SEC,
-  resolveActiveCoverChainId
+  resolveActiveCoverChainId,
+  SUBMITTED_CONFIRMATION_GRACE_SEC
 } from "../../../../lib/mixtape-cover/config";
-import { fetchCoverQuoteChainState } from "../../../../lib/mixtape-cover/crtvai-verifier";
+import {
+  fetchCoverQuoteChainState,
+  fetchCoverWalletBalance
+} from "../../../../lib/mixtape-cover/crtvai-verifier";
 import {
   assertCoverRuntimeEnabled,
+  getActiveReusableCoverQuote,
   getCoverPilotUsage,
   recordQuoteSubmittedTx,
   reserveAndCreateCoverQuote
 } from "../../../../lib/mixtape-cover/db";
+import { reconcileExpiredCoverQuotes } from "../../../../lib/mixtape-cover/reconcile";
 import type { CoverQuoteResponse } from "../../../../lib/mixtape-cover/types";
 import { rateLimitHit } from "../../../../lib/rate-limit";
 
@@ -53,14 +58,100 @@ export async function POST(request: Request) {
       );
     }
 
-    if (config.maxPaidJobs != null || config.maxGeminiCalls != null) {
-      const usage = await getCoverPilotUsage(
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hasLimits = config.maxPaidJobs != null || config.maxGeminiCalls != null;
+
+    // Check capacity/budget once upfront so we can reuse an active quote for this wallet
+    // or reconcile expired quotes on-chain before rejecting for tight capacity.
+    let usage = hasLimits
+      ? await getCoverPilotUsage(
+          config.chainId,
+          nowSec,
+          config.confirmationGraceSec,
+          config.submittedConfirmationGraceSec
+        )
+      : null;
+
+    if (
+      usage &&
+      config.maxGeminiCalls != null &&
+      usage.geminiCallsCount >= config.maxGeminiCalls
+    ) {
+      return Response.json(
+        {
+          error: "Pilot Gemini spending limit reached. New cover payments are paused.",
+          code: "GEMINI_SPEND_LIMIT_REACHED"
+        },
+        { status: 503 }
+      );
+    }
+
+    const reusableQuote = await getActiveReusableCoverQuote({
+      walletAddress: auth.walletAddress,
+      chainId: config.chainId,
+      tokenAddress: config.tokenAddress,
+      treasuryAddress: config.treasuryAddress,
+      nowSec
+    });
+    if (reusableQuote) {
+      const balanceWei = await fetchCoverWalletBalance(config, auth.walletAddress);
+      const reusedResponse: CoverQuoteResponse = {
+        quoteId: reusableQuote.quote_id,
+        walletAddress: auth.walletAddress,
+        chainId: reusableQuote.chain_id,
+        tokenAddress: config.tokenAddress,
+        treasuryAddress: config.treasuryAddress,
+        action: "generate",
+        pricingMode: config.pricingMode,
+        priceUsdcMicros: config.priceUsdcMicros,
+        amountWei: reusableQuote.amount_wei,
+        balanceWei: String(balanceWei),
+        startBlock: reusableQuote.start_block,
+        createdAtSec: reusableQuote.created_at_sec,
+        expiresAtSec: reusableQuote.expires_at_sec
+      };
+      return Response.json(reusedResponse, { headers: { "Cache-Control": "no-store" } });
+    }
+
+    const capacityTight =
+      usage != null &&
+      config.maxPaidJobs != null &&
+      usage.paidJobsCount +
+        usage.pendingSubmittedQuotesCount +
+        usage.activeUnsubmittedQuotesCount >=
+        config.maxPaidJobs;
+
+    if (usage && config.maxPaidJobs != null && usage.paidJobsCount >= config.maxPaidJobs) {
+      return Response.json(
+        {
+          error:
+            "Pilot limit reached. You can still recover, retry, or save your paid cover free.",
+          code: "PILOT_LIMIT_REACHED"
+        },
+        { status: 409 }
+      );
+    }
+
+    // Reconcile expired unreleased quotes on-chain before rejecting or issuing a new quote.
+    const reconcileResult = await reconcileExpiredCoverQuotes({
+      config,
+      nowSec,
+      ...(capacityTight
+        ? { priorityWalletAddress: auth.walletAddress, limit: 5 }
+        : { onlyWalletAddress: auth.walletAddress, limit: 3 })
+    }).catch(() => null);
+
+    if (reconcileResult && (reconcileResult.released > 0 || reconcileResult.recovered > 0) && hasLimits) {
+      usage = await getCoverPilotUsage(
         config.chainId,
-        Math.floor(Date.now() / 1000),
+        nowSec,
         config.confirmationGraceSec,
         config.submittedConfirmationGraceSec
       );
-      if (config.maxPaidJobs != null && usage.paidJobsCount >= config.maxPaidJobs) {
+    }
+
+    if (usage && config.maxPaidJobs != null) {
+      if (usage.paidJobsCount >= config.maxPaidJobs) {
         return Response.json(
           {
             error:
@@ -70,10 +161,7 @@ export async function POST(request: Request) {
           { status: 409 }
         );
       }
-      if (
-        config.maxPaidJobs != null &&
-        usage.paidJobsCount + usage.pendingSubmittedQuotesCount >= config.maxPaidJobs
-      ) {
+      if (usage.paidJobsCount + usage.pendingSubmittedQuotesCount >= config.maxPaidJobs) {
         return Response.json(
           {
             error:
@@ -84,7 +172,6 @@ export async function POST(request: Request) {
         );
       }
       if (
-        config.maxPaidJobs != null &&
         usage.paidJobsCount +
           usage.pendingSubmittedQuotesCount +
           usage.activeUnsubmittedQuotesCount >=
@@ -97,15 +184,6 @@ export async function POST(request: Request) {
             code: "PILOT_QUOTE_RESERVED"
           },
           { status: 409 }
-        );
-      }
-      if (config.maxGeminiCalls != null && usage.geminiCallsCount >= config.maxGeminiCalls) {
-        return Response.json(
-          {
-            error: "Pilot Gemini spending limit reached. New cover payments are paused.",
-            code: "GEMINI_SPEND_LIMIT_REACHED"
-          },
-          { status: 503 }
         );
       }
     }
@@ -128,7 +206,7 @@ export async function POST(request: Request) {
       maxGeminiCalls: config.maxGeminiCalls,
       confirmationGraceSec: config.confirmationGraceSec,
       submittedConfirmationGraceSec: config.submittedConfirmationGraceSec,
-      nowSec: Math.floor(Date.now() / 1000)
+      nowSec
     });
 
     if (reserved.outcome === "blocked") {
@@ -191,7 +269,7 @@ export async function PATCH(request: Request) {
       nowSec,
       prompt: parsed.data.prompt,
       title: parsed.data.title,
-      graceSec: CONFIRMATION_GRACE_SEC
+      graceSec: SUBMITTED_CONFIRMATION_GRACE_SEC
     });
 
     if (!quote) {

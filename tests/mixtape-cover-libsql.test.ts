@@ -5,10 +5,15 @@ import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { Hex } from "viem";
 import { getLibsqlClient, useLibsql } from "../lib/db";
-import { BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID } from "../lib/mixtape-cover/config";
+import { BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID, type ResolvedCoverChainConfig } from "../lib/mixtape-cover/config";
+import {
+  reconcileExpiredCoverQuoteOnChain,
+  type MinimalReconciliationRpcClient
+} from "../lib/mixtape-cover/crtvai-verifier";
 import {
   claimPaidCoverJob,
   createCoverQuote,
+  getActiveReusableCoverQuote,
   getCoverDraftForWallet,
   listPendingSubmittedQuotes,
   listRecoverableCoverJobs,
@@ -17,6 +22,7 @@ import {
   reserveAndCreateCoverQuote,
   reserveGeminiCallBudget
 } from "../lib/mixtape-cover/db";
+import { reconcileExpiredCoverQuotes } from "../lib/mixtape-cover/reconcile";
 import { CoverProviderError } from "../lib/mixtape-cover/gemini";
 import { commitCoverJobToGrove } from "../lib/mixtape-cover/grove-commit";
 import { executeCoverJobGeneration } from "../lib/mixtape-cover/runner";
@@ -27,24 +33,44 @@ const TOKEN = "0x1111111111111111111111111111111111111111" as const;
 const TREASURY = "0x2222222222222222222222222222222222222222" as const;
 const WALLET_A = "0x3333333333333333333333333333333333333333" as const;
 const WALLET_B = "0x4444444444444444444444444444444444444444" as const;
+const WALLET_C = "0x5555555555555555555555555555555555555555" as const;
+const WALLET_D = "0x6666666666666666666666666666666666666666" as const;
 const TX_1 = `0x${"a".repeat(64)}` as Hex;
 const TX_2 = `0x${"b".repeat(64)}` as Hex;
 const TX_3 = `0x${"c".repeat(64)}` as Hex;
+const TX_4 = `0x${"d".repeat(64)}` as Hex;
+const BLOCK_HASH = `0x${"e".repeat(64)}` as Hex;
 
 let tempDir = "";
+let isRemoteTurso = false;
 
 before(async () => {
-  tempDir = await mkdtemp(path.join(tmpdir(), "mixtape-cover-libsql-"));
-  process.env.TURSO_DATABASE_URL = `file:${path.join(tempDir, "turso.db")}`;
-  process.env.TURSO_AUTH_TOKEN = "local-libsql-test-token";
+  const remoteUrl = process.env.TEST_TURSO_DATABASE_URL?.trim();
+  const remoteToken = process.env.TEST_TURSO_AUTH_TOKEN?.trim();
+  if (remoteUrl && remoteToken) {
+    process.env.TURSO_DATABASE_URL = remoteUrl;
+    process.env.TURSO_AUTH_TOKEN = remoteToken;
+    isRemoteTurso = !remoteUrl.startsWith("file:");
+  } else {
+    tempDir = await mkdtemp(path.join(tmpdir(), "mixtape-cover-libsql-"));
+    process.env.TURSO_DATABASE_URL = `file:${path.join(tempDir, "turso.db")}`;
+    process.env.TURSO_AUTH_TOKEN = "local-libsql-test-token";
+  }
   assert.equal(useLibsql(), true, "test must exercise the real @libsql/client path");
 
   await sqlRun(
-    "INSERT OR IGNORE INTO creators (id, wallet_address) VALUES (1, ?), (2, ?)",
-    [WALLET_A.toLowerCase(), WALLET_B.toLowerCase()]
+    "INSERT OR IGNORE INTO creators (id, wallet_address) VALUES (1, ?), (2, ?), (3, ?), (4, ?)",
+    [
+      WALLET_A.toLowerCase(),
+      WALLET_B.toLowerCase(),
+      WALLET_C.toLowerCase(),
+      WALLET_D.toLowerCase()
+    ]
   );
   // Match remote Turso's WAL journal mode when exercising local @libsql/client file: URLs.
-  await getLibsqlClient().execute("PRAGMA journal_mode = WAL");
+  if (!isRemoteTurso) {
+    await getLibsqlClient().execute("PRAGMA journal_mode = WAL");
+  }
 });
 
 beforeEach(async () => {
@@ -343,4 +369,318 @@ test("libSQL atomic pilot quote capacity reservation allows only one payable quo
     nowSec: 999_999
   });
   assert.equal(afterClear.outcome, "created");
+});
+
+test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, concurrent wallets, over-capacity late recovery, and replay protection", async () => {
+  const baseConfig = {
+    chainId: BASE_MAINNET_CHAIN_ID,
+    minConfirmations: 1,
+    confirmationGraceSec: 900,
+    submittedConfirmationGraceSec: 3600
+  } as ResolvedCoverChainConfig;
+
+  const makeReconcileClient = (opts: {
+    latestBlockNumber?: bigint;
+    latestTimestamp?: bigint;
+    logs?: Array<{
+      address: `0x${string}`;
+      transactionHash: Hex | null;
+      logIndex: number | null;
+      blockNumber: bigint | null;
+      args?: { from?: `0x${string}`; to?: `0x${string}`; value?: bigint };
+    }>;
+    logTimestamps?: Record<string, bigint>;
+    throwGetLogs?: Error;
+    receiptError?: Error;
+    receipt?: {
+      status: "success" | "reverted";
+      blockNumber: bigint;
+      blockHash: Hex;
+      logs: unknown[];
+    };
+  }): MinimalReconciliationRpcClient => ({
+    getChainId: async () => BASE_MAINNET_CHAIN_ID,
+    getBlock: async (args) => {
+      if (args?.blockNumber != null) {
+        const ts = opts.logTimestamps?.[args.blockNumber.toString()] ?? opts.latestTimestamp ?? BigInt(1_100);
+        return { number: args.blockNumber, hash: BLOCK_HASH, timestamp: ts };
+      }
+      return {
+        number: opts.latestBlockNumber ?? BigInt(200),
+        hash: BLOCK_HASH,
+        timestamp: opts.latestTimestamp ?? BigInt(1_500)
+      };
+    },
+    getTransactionReceipt: async () => {
+      if (opts.receiptError) throw opts.receiptError;
+      if (!opts.receipt) throw new Error("TransactionReceiptNotFoundError: not found");
+      return opts.receipt as never;
+    },
+    getLogs: async () => {
+      if (opts.throwGetLogs) throw opts.throwGetLogs;
+      return opts.logs ?? [];
+    }
+  });
+
+  // 1. One active quote reused per verified wallet (sequential + concurrent clicks).
+  const [rA1, rA2, rA3] = await Promise.all([
+    reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1050
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 101, createdAtSec: 1001, expiresAtSec: 1301,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1050
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 102, createdAtSec: 1002, expiresAtSec: 1302,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1050
+    })
+  ]);
+  assert.equal(rA1.outcome, "created");
+  assert.equal(rA2.outcome, "created");
+  assert.equal(rA3.outcome, "created");
+  if (rA1.outcome !== "created" || rA2.outcome !== "created" || rA3.outcome !== "created") return;
+  assert.equal(rA1.quote.quote_id, rA2.quote.quote_id);
+  assert.equal(rA1.quote.quote_id, rA3.quote.quote_id);
+  assert.equal((await sqlAll("SELECT * FROM mixtape_cover_quotes")).length, 1);
+
+  const reusable = await getActiveReusableCoverQuote({
+    walletAddress: WALLET_A,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN,
+    treasuryAddress: TREASURY,
+    nowSec: 1100
+  });
+  assert.equal(reusable?.quote_id, rA1.quote.quote_id);
+
+  // 2. Concurrent wallets racing under maxPaidJobs=2 (WALLET_A already holds 1 slot, so only 1 of B/C/D may win).
+  const [raceB, raceC, raceD, dupA] = await Promise.all([
+    reserveAndCreateCoverQuote({
+      creatorId: 2, walletAddress: WALLET_B, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 105, createdAtSec: 1050, expiresAtSec: 1350,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1100
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 3, walletAddress: WALLET_C, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 105, createdAtSec: 1050, expiresAtSec: 1350,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1100
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 4, walletAddress: WALLET_D, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 105, createdAtSec: 1050, expiresAtSec: 1350,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1100
+    }),
+    reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+      startBlock: 105, createdAtSec: 1050, expiresAtSec: 1350,
+      maxPaidJobs: 2, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1100
+    })
+  ]);
+  assert.equal(dupA.outcome, "created");
+  if (dupA.outcome === "created") {
+    assert.equal(dupA.quote.quote_id, rA1.quote.quote_id);
+    assert.equal(dupA.reused, true);
+  }
+  const bcdResults = [raceB, raceC, raceD];
+  assert.equal(bcdResults.filter((r) => r.outcome === "created").length, 1);
+  assert.equal(
+    bcdResults.filter((r) => r.outcome === "blocked" && r.code === "PILOT_QUOTE_RESERVED").length,
+    2
+  );
+  const winningOther =
+    raceB.outcome === "created"
+      ? raceB.quote
+      : raceC.outcome === "created"
+        ? raceC.quote
+        : raceD.outcome === "created"
+          ? raceD.quote
+          : null;
+  assert.ok(winningOther);
+
+  // 3. Abandoned expired quote reconciliation:
+  // 3a. Within 60s settle buffer -> still_pending (must NOT release).
+  const bufRes = await reconcileExpiredCoverQuotes({
+    config: baseConfig,
+    nowSec: 1400,
+    onlyWalletAddress: WALLET_A,
+    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(1340) })
+  });
+  assert.equal(bufRes.pending, 1);
+  assert.equal(bufRes.released, 0);
+
+  // 3b. RPC failure -> inconclusive (fail-closed, must NOT release).
+  const errRes = await reconcileExpiredCoverQuotes({
+    config: baseConfig,
+    nowSec: 1500,
+    onlyWalletAddress: WALLET_A,
+    clientOverride: makeReconcileClient({
+      latestTimestamp: BigInt(1500),
+      throwGetLogs: new Error("RPC timeout")
+    })
+  });
+  assert.equal(errRes.inconclusive, 1);
+  assert.equal(errRes.released, 0);
+
+  // 3c. Missing txHash + matching unclaimed Transfer log -> recovered, NOT released!
+  const foundRes = await reconcileExpiredCoverQuotes({
+    config: baseConfig,
+    nowSec: 1500,
+    onlyWalletAddress: WALLET_A,
+    clientOverride: makeReconcileClient({
+      latestTimestamp: BigInt(1500),
+      logs: [
+        {
+          address: TOKEN,
+          transactionHash: TX_1,
+          logIndex: 3,
+          blockNumber: BigInt(120),
+          args: { from: WALLET_A, to: TREASURY, value: BigInt(1000) }
+        }
+      ],
+      logTimestamps: { "120": BigInt(1200) }
+    })
+  });
+  assert.equal(foundRes.recovered, 1);
+  assert.equal(foundRes.released, 0);
+  const pendingA = await listPendingSubmittedQuotes(WALLET_A, BASE_MAINNET_CHAIN_ID, 1500, 3600);
+  assert.equal(pendingA.length, 1);
+  assert.equal(pendingA[0]!.txHash, TX_1);
+
+  // 3d. Releasing an abandoned unpaid quote past settle buffer frees slot for another wallet.
+  const releasedOther = await reconcileExpiredCoverQuotes({
+    config: baseConfig,
+    nowSec: 1500,
+    onlyWalletAddress: winningOther.wallet_address,
+    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(1500), logs: [] })
+  });
+  assert.equal(releasedOther.released, 1);
+
+  // Re-test unit helper: already-claimed receipt is skipped and does NOT block releasing a later abandoned quote.
+  const skipCheck = await reconcileExpiredCoverQuoteOnChain({
+    config: baseConfig,
+    quote: { ...winningOther, submitted_tx_hash: null, submitted_at_sec: null },
+    isReceiptAlreadyClaimed: async () => true,
+    clientOverride: makeReconcileClient({
+      latestTimestamp: BigInt(1500),
+      logs: [
+        {
+          address: TOKEN,
+          transactionHash: TX_2,
+          logIndex: 0,
+          blockNumber: BigInt(130),
+          args: { from: winningOther.wallet_address as `0x${string}`, to: TREASURY, value: BigInt(1000) }
+        }
+      ],
+      logTimestamps: { "130": BigInt(1250) }
+    })
+  });
+  assert.equal(skipCheck.outcome, "unpaid_verified");
+
+  // 4. Late confirmation recovery EVEN WHEN maxPaidJobs=2 capacity is already reached + replay protection.
+  const qFill1 = await createCoverQuote({
+    creatorId: 3, walletAddress: WALLET_C, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 140, createdAtSec: 1500, expiresAtSec: 1800
+  });
+  const qFill2 = await createCoverQuote({
+    creatorId: 4, walletAddress: WALLET_D, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 140, createdAtSec: 1500, expiresAtSec: 1800
+  });
+  const fill1 = await claimPaidCoverJob({
+    quote: qFill1, txHash: TX_2, logIndex: 0, blockNumber: 150, blockTimeSec: 1520,
+    prompt: "Fill 1", title: "F1", maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 2
+  });
+  const fill2 = await claimPaidCoverJob({
+    quote: qFill2, txHash: TX_3, logIndex: 0, blockNumber: 151, blockTimeSec: 1530,
+    prompt: "Fill 2", title: "F2", maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 2
+  });
+  assert.equal(fill1.outcome, "claimed");
+  assert.equal(fill2.outcome, "claimed");
+
+  // Even if WALLET_A's reservation was earlier released, recording a late txHash resurfaces it...
+  await releaseCoverQuoteReservation({ quoteId: rA1.quote.quote_id, reason: "test_release" });
+  await recordQuoteSubmittedTx({
+    quoteId: rA1.quote.quote_id,
+    walletAddress: WALLET_A,
+    txHash: TX_1,
+    nowSec: 1600,
+    graceSec: 3600
+  });
+  assert.equal(
+    (await listPendingSubmittedQuotes(WALLET_A, BASE_MAINNET_CHAIN_ID, 1600, 3600)).length,
+    1
+  );
+
+  // ...and allowOverCapacityRecovery=true honors the verified payment despite paidJobsCount === maxPaidJobs!
+  const recoveredOverCap = await claimPaidCoverJob({
+    quote: rA1.quote, txHash: TX_1, logIndex: 3, blockNumber: 120, blockTimeSec: 1200,
+    prompt: "Late paid cover", title: "Late A",
+    maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 2, allowOverCapacityRecovery: true
+  });
+  assert.equal(recoveredOverCap.outcome, "claimed");
+  assert.equal((await sqlAll("SELECT * FROM mixtape_cover_jobs WHERE chain_id = ?", [BASE_MAINNET_CHAIN_ID])).length, 3);
+
+  // Replay protection remains unconditional even with allowOverCapacityRecovery=true.
+  const qReplay = await createCoverQuote({
+    creatorId: 2, walletAddress: WALLET_B, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+  });
+  const replayRes = await claimPaidCoverJob({
+    quote: qReplay, txHash: TX_1, logIndex: 3, blockNumber: 120, blockTimeSec: 1200,
+    prompt: "Replay", title: "R",
+    maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 2, allowOverCapacityRecovery: true
+  });
+  assert.equal(replayRes.outcome, "conflict");
+  if (replayRes.outcome === "conflict") {
+    assert.equal(replayRes.code, "TX_ALREADY_USED");
+  }
+
+  await sqlRun(
+    `INSERT INTO playlist_ai_orders (id, creator_id, treasury, amount, start_block, expires)
+     VALUES ('ord-turso-replay', 2, ?, '1000', 100, 1300)`,
+    [TREASURY.toLowerCase()]
+  );
+  const crossReplay = await claimPlaylistOrderReceipt({
+    orderId: "ord-turso-replay",
+    chainId: BASE_MAINNET_CHAIN_ID,
+    txHash: TX_1,
+    logIndex: 3,
+    walletAddress: WALLET_A,
+    tokenAddress: TOKEN,
+    amountWei: "1000",
+    blockNumber: 120,
+    blockTimeSec: 1200
+  });
+  assert.equal(crossReplay, false);
+
+  // And TX_4 unused cannot claim without allowOverCapacityRecovery while over cap.
+  const blockedNew = await claimPaidCoverJob({
+    quote: qReplay, txHash: TX_4, logIndex: 0, blockNumber: 160, blockTimeSec: 1600,
+    prompt: "Over cap blocked", title: "B",
+    maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 2
+  });
+  assert.equal(blockedNew.outcome, "conflict");
+  if (blockedNew.outcome === "conflict") {
+    assert.equal(blockedNew.code, "PILOT_LIMIT_REACHED");
+  }
 });

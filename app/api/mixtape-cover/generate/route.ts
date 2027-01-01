@@ -90,7 +90,8 @@ export async function POST(request: Request) {
       title: parsed.data.title,
       maxRetries: config.maxRetries,
       maxUncertainTimeouts: config.maxUncertainTimeouts,
-      maxPaidJobs: config.maxPaidJobs
+      maxPaidJobs: config.maxPaidJobs,
+      allowOverCapacityRecovery: true
     });
 
     if (claim.outcome === "conflict") {

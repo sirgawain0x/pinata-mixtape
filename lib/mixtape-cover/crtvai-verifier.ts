@@ -4,6 +4,7 @@ import {
   fallback,
   getAddress,
   http,
+  parseAbiItem,
   parseEventLogs,
   type Address,
   type Hex,
@@ -20,6 +21,13 @@ import { METOKENS_ABI } from "../metokens";
 import { BASE_MAINNET_CHAIN_ID, type ResolvedCoverChainConfig } from "./config";
 
 export const MAX_QUOTE_BLOCK_STALENESS_SEC = 45;
+export const RECONCILE_UNSUBMITTED_SETTLE_BUFFER_SEC = 60;
+export const RECONCILE_LOG_CHUNK_BLOCKS = BigInt(2_000);
+export const RECONCILE_MAX_SCAN_BLOCKS = BigInt(20_000);
+
+const ERC20_TRANSFER_EVENT = parseAbiItem(
+  "event Transfer(address indexed from, address indexed to, uint256 value)"
+);
 
 export type VerifiableCoverQuote = {
   quote_id: string;
@@ -368,6 +376,251 @@ export type MinimalVerificationRpcClient = {
   getBlock: (args: { blockNumber: bigint }) => Promise<{ hash: Hex; timestamp: bigint }>;
   getTransactionReceipt: (args: { hash: Hex }) => Promise<TransactionReceipt>;
 };
+
+export type MinimalReconciliationRpcClient = {
+  getChainId: () => Promise<number>;
+  getBlock: (args?: {
+    blockNumber?: bigint;
+  }) => Promise<{ number: bigint; hash: Hex; timestamp: bigint }>;
+  getTransactionReceipt: (args: { hash: Hex }) => Promise<TransactionReceipt>;
+  getLogs: (args: {
+    address: Address;
+    event: unknown;
+    args: { from: Address; to: Address };
+    fromBlock: bigint;
+    toBlock: bigint;
+  }) => Promise<
+    Array<{
+      address: Address;
+      transactionHash: Hex | null;
+      logIndex: number | null;
+      blockNumber: bigint | null;
+      args?: { from?: Address; to?: Address; value?: bigint };
+    }>
+  >;
+};
+
+export type CoverQuoteReconciliationResult =
+  | {
+      outcome: "payment_found";
+      txHash: Hex;
+      logIndex: number;
+      blockNumber: number;
+      blockTimestampSec: number;
+    }
+  | {
+      outcome: "unpaid_verified";
+      reason: "reconciled_unpaid_onchain" | "reconciled_tx_reverted";
+      scannedToBlock: number;
+    }
+  | { outcome: "still_pending"; reason: string }
+  | { outcome: "inconclusive"; reason: string };
+
+export async function fetchCoverWalletBalance(
+  config: ResolvedCoverChainConfig,
+  walletAddress: Address
+): Promise<bigint> {
+  const client = createCoverPublicClient(config);
+  return client.readContract({
+    address: getAddress(config.tokenAddress),
+    abi: erc20Abi,
+    functionName: "balanceOf",
+    args: [getAddress(walletAddress)]
+  });
+}
+
+/**
+ * Checks on-chain state before releasing an expired quote reservation.
+ * Missing `submitted_tx_hash` never proves non-payment: this scans ERC-20
+ * `Transfer` logs from the quoted wallet to the treasury after `start_block`
+ * and fails closed (`inconclusive` / `still_pending`) on any RPC uncertainty.
+ */
+export async function reconcileExpiredCoverQuoteOnChain(params: {
+  config: ResolvedCoverChainConfig;
+  quote: VerifiableCoverQuote;
+  isReceiptAlreadyClaimed?: (txHash: Hex, logIndex: number) => Promise<boolean>;
+  clientOverride?: MinimalReconciliationRpcClient;
+  settleBufferSec?: number;
+}): Promise<CoverQuoteReconciliationResult> {
+  const { config, quote } = params;
+  const settleBuffer = params.settleBufferSec ?? RECONCILE_UNSUBMITTED_SETTLE_BUFFER_SEC;
+  const client =
+    params.clientOverride ??
+    (createCoverPublicClient(config) as unknown as MinimalReconciliationRpcClient);
+
+  try {
+    const rpcChainId = await client.getChainId();
+    if (rpcChainId !== config.chainId) {
+      return {
+        outcome: "inconclusive",
+        reason: `RPC chain mismatch: expected ${config.chainId}, got ${rpcChainId}.`
+      };
+    }
+
+    const latestBlock = await client.getBlock();
+    const latestTs = Number(latestBlock.timestamp);
+    let submittedTxReverted = false;
+
+    if (quote.submitted_tx_hash) {
+      const normalizedSubmitted = quote.submitted_tx_hash.toLowerCase() as Hex;
+      let receipt: TransactionReceipt | null = null;
+      try {
+        receipt = await client.getTransactionReceipt({ hash: normalizedSubmitted });
+      } catch (error) {
+        const message = error instanceof Error ? error.message.toLowerCase() : "";
+        const isNotFound =
+          message.includes("not be found") ||
+          message.includes("not found") ||
+          (error as { name?: string })?.name === "TransactionReceiptNotFoundError";
+        if (!isNotFound) {
+          return {
+            outcome: "inconclusive",
+            reason: "Failed to fetch submitted transaction receipt from RPC."
+          };
+        }
+      }
+
+      if (receipt) {
+        const confirmations =
+          latestBlock.number >= receipt.blockNumber
+            ? Number(latestBlock.number - receipt.blockNumber + BigInt(1))
+            : 0;
+        if (receipt.status === "success") {
+          const receiptBlock = await client.getBlock({ blockNumber: receipt.blockNumber });
+          const check = findMatchingCoverTransferLog({
+            quote,
+            txHash: normalizedSubmitted,
+            receipt,
+            blockHash: receiptBlock.hash,
+            blockTimestampSec: Number(receiptBlock.timestamp),
+            confirmations,
+            minConfirmations: config.minConfirmations,
+            confirmationGraceSec: config.confirmationGraceSec,
+            submittedConfirmationGraceSec: config.submittedConfirmationGraceSec
+          });
+          if (check.ok) {
+            const alreadyClaimed = params.isReceiptAlreadyClaimed
+              ? await params.isReceiptAlreadyClaimed(check.txHash, check.logIndex)
+              : false;
+            if (!alreadyClaimed) {
+              return {
+                outcome: "payment_found",
+                txHash: check.txHash,
+                logIndex: check.logIndex,
+                blockNumber: check.blockNumber,
+                blockTimestampSec: check.blockTimestampSec
+              };
+            }
+          } else if (check.code === "PAYMENT_UNCONFIRMED") {
+            return {
+              outcome: "still_pending",
+              reason: check.message
+            };
+          }
+        } else if (receipt.status === "reverted" && confirmations >= config.minConfirmations) {
+          submittedTxReverted = true;
+        }
+      } else if (latestTs <= quote.expires_at_sec + config.submittedConfirmationGraceSec) {
+        return {
+          outcome: "still_pending",
+          reason: "Submitted transaction is still within its confirmation window."
+        };
+      }
+    } else if (latestTs <= quote.expires_at_sec + settleBuffer) {
+      return {
+        outcome: "still_pending",
+        reason: "Quote is still within post-expiry settlement buffer."
+      };
+    }
+
+    const fromBlock = BigInt(quote.start_block) + BigInt(1);
+    const toBlock = latestBlock.number;
+    if (toBlock < fromBlock) {
+      return {
+        outcome: "still_pending",
+        reason: "No blocks mined after quote start block yet."
+      };
+    }
+    if (toBlock - fromBlock > RECONCILE_MAX_SCAN_BLOCKS) {
+      return {
+        outcome: "inconclusive",
+        reason: "Block scan range exceeds safe RPC reconciliation window."
+      };
+    }
+
+    const expectedAmount = BigInt(quote.amount_wei);
+    const maxAllowedTimestampSec =
+      quote.expires_at_sec +
+      (quote.submitted_tx_hash
+        ? config.submittedConfirmationGraceSec
+        : config.confirmationGraceSec);
+
+    const tokenAddress = getAddress(quote.token_address);
+    const fromAddress = getAddress(quote.wallet_address);
+    const toAddress = getAddress(quote.treasury_address);
+
+    for (let cursor = fromBlock; cursor <= toBlock; cursor += RECONCILE_LOG_CHUNK_BLOCKS) {
+      const chunkEnd =
+        cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1) <= toBlock
+          ? cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1)
+          : toBlock;
+      const logs = await client.getLogs({
+        address: tokenAddress,
+        event: ERC20_TRANSFER_EVENT,
+        args: { from: fromAddress, to: toAddress },
+        fromBlock: cursor,
+        toBlock: chunkEnd
+      });
+
+      for (const log of logs) {
+        if (
+          log.transactionHash == null ||
+          log.logIndex == null ||
+          log.blockNumber == null ||
+          log.args?.value !== expectedAmount
+        ) {
+          continue;
+        }
+        const txHash = log.transactionHash.toLowerCase() as Hex;
+        const logIndex = Number(log.logIndex);
+        const alreadyClaimed = params.isReceiptAlreadyClaimed
+          ? await params.isReceiptAlreadyClaimed(txHash, logIndex)
+          : false;
+        if (alreadyClaimed) {
+          continue;
+        }
+        const logBlock = await client.getBlock({ blockNumber: log.blockNumber });
+        const blockTimestampSec = Number(logBlock.timestamp);
+        if (
+          blockTimestampSec >= quote.created_at_sec &&
+          blockTimestampSec <= maxAllowedTimestampSec
+        ) {
+          return {
+            outcome: "payment_found",
+            txHash,
+            logIndex,
+            blockNumber: Number(log.blockNumber),
+            blockTimestampSec
+          };
+        }
+      }
+    }
+
+    return {
+      outcome: "unpaid_verified",
+      reason: submittedTxReverted ? "reconciled_tx_reverted" : "reconciled_unpaid_onchain",
+      scannedToBlock: Number(toBlock)
+    };
+  } catch (error) {
+    return {
+      outcome: "inconclusive",
+      reason:
+        error instanceof Error
+          ? error.message.slice(0, 180)
+          : "RPC error while reconciling expired quote."
+    };
+  }
+}
 
 export async function verifyOnChainCoverPayment(
   config: ResolvedCoverChainConfig,
