@@ -130,6 +130,74 @@ describe("libsql resilience and schema bootstrap fast-path", () => {
     assert.deepEqual(versionWrite.args, ["bootstrap_version", SCHEMA_BOOTSTRAP_VERSION]);
   });
 
+  it("upgrades early v3 databases lacking reservation columns to v4", async () => {
+    assert.equal(SCHEMA_BOOTSTRAP_VERSION, "2026-12-31-v4-cover-reservation");
+    const executed: Array<{ sql: string; args?: unknown[] }> = [];
+    let executeMultipleCalls = 0;
+
+    const tableCols: Record<string, string[]> = {
+      mixes: ["creators", "genre", "source_url", "cover_url", "is_public", "slug", "published_at", "creator_id"],
+      songs: [
+        "musicbrainz_id",
+        "youtube_url",
+        "embed_source_kind",
+        "embed_iframe_url",
+        "release_date",
+        "album_title",
+        "audio_cid",
+        "audio_url",
+        "duration_seconds",
+        "is_curated",
+        "creative_tv_url",
+        "creative_tv_post_id",
+        "livepeer_playback_id"
+      ],
+      mix_moments: ["segment_id"],
+      creators: ["metoken_address"],
+      mixtape_cover_quotes: ["submitted_prompt", "submitted_title"]
+    };
+
+    const client = {
+      async execute(stmt: string | { sql: string; args?: unknown[] }) {
+        const sql = typeof stmt === "string" ? stmt : stmt.sql;
+        const args = typeof stmt === "string" ? undefined : stmt.args;
+        executed.push({ sql, args });
+
+        if (sql.includes("SELECT value FROM _schema_meta")) {
+          return emptyResult(["value"], [{ value: "2026-12-30-v3-cover-pilot" }]);
+        }
+        const pragmaMatch = sql.match(/^PRAGMA table_info\((\w+)\)$/);
+        if (pragmaMatch) {
+          const cols = tableCols[pragmaMatch[1]!] ?? [];
+          return emptyResult(
+            ["cid", "name"],
+            cols.map((name, cid) => ({ cid, name }))
+          );
+        }
+        if (sql.includes("sqlite_master")) {
+          return emptyResult(["sql"], [{ sql: "CREATE TABLE voice_clones (id INT, UNIQUE(creator_id, provider, external_voice_id))" }]);
+        }
+        return emptyResult();
+      },
+      async executeMultiple() {
+        executeMultipleCalls += 1;
+      }
+    } as unknown as Client;
+
+    await bootstrapLibsql(client);
+
+    const alters = executed.filter((e) => e.sql.startsWith("ALTER TABLE")).map((e) => e.sql);
+    assert.deepEqual(alters, [
+      "ALTER TABLE mixtape_cover_quotes ADD COLUMN reservation_released_at INTEGER",
+      "ALTER TABLE mixtape_cover_quotes ADD COLUMN reservation_release_reason TEXT"
+    ]);
+    assert.equal(executeMultipleCalls, 2);
+
+    const versionWrite = executed.find((e) => e.sql.includes("INSERT OR REPLACE INTO _schema_meta"));
+    assert.ok(versionWrite);
+    assert.deepEqual(versionWrite.args, ["bootstrap_version", "2026-12-31-v4-cover-reservation"]);
+  });
+
   it("rethrows transient ETIMEDOUT errors on the fast-path check instead of swallowing them", async () => {
     const timeoutCause = Object.assign(new Error("write ETIMEDOUT"), { code: "ETIMEDOUT" });
     const client = {
