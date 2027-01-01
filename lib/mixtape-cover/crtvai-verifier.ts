@@ -24,6 +24,7 @@ export const MAX_QUOTE_BLOCK_STALENESS_SEC = 45;
 export const RECONCILE_UNSUBMITTED_SETTLE_BUFFER_SEC = 60;
 export const RECONCILE_LOG_CHUNK_BLOCKS = BigInt(2_000);
 export const RECONCILE_MAX_SCAN_BLOCKS = BigInt(20_000);
+export const FINAL_UNPAID_RELEASE_REASON = "reconciled_window_closed_unpaid" as const;
 
 const ERC20_TRANSFER_EVENT = parseAbiItem(
   "event Transfer(address indexed from, address indexed to, uint256 value)"
@@ -410,11 +411,80 @@ export type CoverQuoteReconciliationResult =
     }
   | {
       outcome: "unpaid_verified";
-      reason: "reconciled_unpaid_onchain" | "reconciled_tx_reverted";
+      reason: typeof FINAL_UNPAID_RELEASE_REASON | "reconciled_tx_reverted";
       scannedToBlock: number;
     }
   | { outcome: "still_pending"; reason: string }
   | { outcome: "inconclusive"; reason: string };
+
+export function resolveQuoteMaxAllowedTimestampSec(
+  quote: VerifiableCoverQuote,
+  config: Pick<ResolvedCoverChainConfig, "confirmationGraceSec" | "submittedConfirmationGraceSec">
+): number {
+  const registeredBeforeExpiry =
+    Boolean(quote.submitted_tx_hash) &&
+    quote.submitted_at_sec !== null &&
+    quote.submitted_at_sec <= quote.expires_at_sec;
+
+  return (
+    quote.expires_at_sec +
+    (registeredBeforeExpiry
+      ? config.submittedConfirmationGraceSec
+      : config.confirmationGraceSec)
+  );
+}
+
+/**
+ * Binary-searches the inclusive last block whose timestamp is <= `maxAllowedTimestampSec`.
+ * Bounds log reconciliation to the quote's actual payment window instead of `latestBlock`,
+ * so arbitrarily old abandoned quotes remain reconcilable in O(log N) RPC calls.
+ */
+async function findQuoteWindowEndBlock(params: {
+  client: MinimalReconciliationRpcClient;
+  quote: VerifiableCoverQuote;
+  maxAllowedTimestampSec: number;
+  latestBlock: { number: bigint; hash: Hex; timestamp: bigint };
+}): Promise<{ windowClosed: boolean; scanEndBlock: bigint | null }> {
+  const fromBlock = BigInt(params.quote.start_block) + BigInt(1);
+  if (params.latestBlock.number < fromBlock) {
+    return { windowClosed: false, scanEndBlock: null };
+  }
+  if (Number(params.latestBlock.timestamp) <= params.maxAllowedTimestampSec) {
+    return { windowClosed: false, scanEndBlock: params.latestBlock.number };
+  }
+
+  const firstBlock = await params.client.getBlock({ blockNumber: fromBlock });
+  if (Number(firstBlock.timestamp) > params.maxAllowedTimestampSec) {
+    return { windowClosed: true, scanEndBlock: null };
+  }
+
+  let lo = fromBlock;
+  let hi = params.latestBlock.number;
+
+  // One fast upper-bound probe near the quote window length avoids scanning wide spans on Base (~2s/block).
+  const windowSec = Math.max(64, params.maxAllowedTimestampSec - params.quote.created_at_sec);
+  const probe = lo + BigInt(windowSec);
+  if (probe > lo && probe < hi) {
+    const probeBlock = await params.client.getBlock({ blockNumber: probe });
+    if (Number(probeBlock.timestamp) > params.maxAllowedTimestampSec) {
+      hi = probe;
+    } else {
+      lo = probe;
+    }
+  }
+
+  while (lo + BigInt(1) < hi) {
+    const mid = lo + (hi - lo) / BigInt(2);
+    const midBlock = await params.client.getBlock({ blockNumber: mid });
+    if (Number(midBlock.timestamp) <= params.maxAllowedTimestampSec) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  return { windowClosed: true, scanEndBlock: lo };
+}
 
 export async function fetchCoverWalletBalance(
   config: ResolvedCoverChainConfig,
@@ -430,10 +500,12 @@ export async function fetchCoverWalletBalance(
 }
 
 /**
- * Checks on-chain state before releasing an expired quote reservation.
- * Missing `submitted_tx_hash` never proves non-payment: this scans ERC-20
- * `Transfer` logs from the quoted wallet to the treasury after `start_block`
- * and fails closed (`inconclusive` / `still_pending`) on any RPC uncertainty.
+ * Checks on-chain state strictly bounded to the quote's payment window before releasing
+ * an expired quote reservation.
+ * - Never releases a quote while a valid late payment can still arrive during its grace window.
+ * - Bounds log scans via binary search to the quote's payment window (not `latestBlock`),
+ *   so old abandoned quotes past 20,000 blocks still reconcile cleanly instead of stalling forever.
+ * - Fails closed (`inconclusive` / `still_pending`) on any RPC uncertainty.
  */
 export async function reconcileExpiredCoverQuoteOnChain(params: {
   config: ResolvedCoverChainConfig;
@@ -443,7 +515,6 @@ export async function reconcileExpiredCoverQuoteOnChain(params: {
   settleBufferSec?: number;
 }): Promise<CoverQuoteReconciliationResult> {
   const { config, quote } = params;
-  const settleBuffer = params.settleBufferSec ?? RECONCILE_UNSUBMITTED_SETTLE_BUFFER_SEC;
   const client =
     params.clientOverride ??
     (createCoverPublicClient(config) as unknown as MinimalReconciliationRpcClient);
@@ -458,7 +529,7 @@ export async function reconcileExpiredCoverQuoteOnChain(params: {
     }
 
     const latestBlock = await client.getBlock();
-    const latestTs = Number(latestBlock.timestamp);
+    const maxAllowedTimestampSec = resolveQuoteMaxAllowedTimestampSec(quote, config);
     let submittedTxReverted = false;
 
     if (quote.submitted_tx_hash) {
@@ -520,96 +591,89 @@ export async function reconcileExpiredCoverQuoteOnChain(params: {
         } else if (receipt.status === "reverted" && confirmations >= config.minConfirmations) {
           submittedTxReverted = true;
         }
-      } else if (latestTs <= quote.expires_at_sec + config.submittedConfirmationGraceSec) {
-        return {
-          outcome: "still_pending",
-          reason: "Submitted transaction is still within its confirmation window."
-        };
       }
-    } else if (latestTs <= quote.expires_at_sec + settleBuffer) {
-      return {
-        outcome: "still_pending",
-        reason: "Quote is still within post-expiry settlement buffer."
-      };
     }
 
     const fromBlock = BigInt(quote.start_block) + BigInt(1);
-    const toBlock = latestBlock.number;
-    if (toBlock < fromBlock) {
-      return {
-        outcome: "still_pending",
-        reason: "No blocks mined after quote start block yet."
-      };
-    }
-    if (toBlock - fromBlock > RECONCILE_MAX_SCAN_BLOCKS) {
-      return {
-        outcome: "inconclusive",
-        reason: "Block scan range exceeds safe RPC reconciliation window."
-      };
-    }
+    const { windowClosed, scanEndBlock } = await findQuoteWindowEndBlock({
+      client,
+      quote,
+      maxAllowedTimestampSec,
+      latestBlock
+    });
 
-    const expectedAmount = BigInt(quote.amount_wei);
-    const maxAllowedTimestampSec =
-      quote.expires_at_sec +
-      (quote.submitted_tx_hash
-        ? config.submittedConfirmationGraceSec
-        : config.confirmationGraceSec);
+    if (scanEndBlock !== null) {
+      if (scanEndBlock - fromBlock > RECONCILE_MAX_SCAN_BLOCKS) {
+        return {
+          outcome: "inconclusive",
+          reason: "Quote payment window block span exceeds safe RPC reconciliation limit."
+        };
+      }
 
-    const tokenAddress = getAddress(quote.token_address);
-    const fromAddress = getAddress(quote.wallet_address);
-    const toAddress = getAddress(quote.treasury_address);
+      const expectedAmount = BigInt(quote.amount_wei);
+      const tokenAddress = getAddress(quote.token_address);
+      const fromAddress = getAddress(quote.wallet_address);
+      const toAddress = getAddress(quote.treasury_address);
 
-    for (let cursor = fromBlock; cursor <= toBlock; cursor += RECONCILE_LOG_CHUNK_BLOCKS) {
-      const chunkEnd =
-        cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1) <= toBlock
-          ? cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1)
-          : toBlock;
-      const logs = await client.getLogs({
-        address: tokenAddress,
-        event: ERC20_TRANSFER_EVENT,
-        args: { from: fromAddress, to: toAddress },
-        fromBlock: cursor,
-        toBlock: chunkEnd
-      });
+      for (let cursor = fromBlock; cursor <= scanEndBlock; cursor += RECONCILE_LOG_CHUNK_BLOCKS) {
+        const chunkEnd =
+          cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1) <= scanEndBlock
+            ? cursor + RECONCILE_LOG_CHUNK_BLOCKS - BigInt(1)
+            : scanEndBlock;
+        const logs = await client.getLogs({
+          address: tokenAddress,
+          event: ERC20_TRANSFER_EVENT,
+          args: { from: fromAddress, to: toAddress },
+          fromBlock: cursor,
+          toBlock: chunkEnd
+        });
 
-      for (const log of logs) {
-        if (
-          log.transactionHash == null ||
-          log.logIndex == null ||
-          log.blockNumber == null ||
-          log.args?.value !== expectedAmount
-        ) {
-          continue;
-        }
-        const txHash = log.transactionHash.toLowerCase() as Hex;
-        const logIndex = Number(log.logIndex);
-        const alreadyClaimed = params.isReceiptAlreadyClaimed
-          ? await params.isReceiptAlreadyClaimed(txHash, logIndex)
-          : false;
-        if (alreadyClaimed) {
-          continue;
-        }
-        const logBlock = await client.getBlock({ blockNumber: log.blockNumber });
-        const blockTimestampSec = Number(logBlock.timestamp);
-        if (
-          blockTimestampSec >= quote.created_at_sec &&
-          blockTimestampSec <= maxAllowedTimestampSec
-        ) {
-          return {
-            outcome: "payment_found",
-            txHash,
-            logIndex,
-            blockNumber: Number(log.blockNumber),
-            blockTimestampSec
-          };
+        for (const log of logs) {
+          if (
+            log.transactionHash == null ||
+            log.logIndex == null ||
+            log.blockNumber == null ||
+            log.args?.value !== expectedAmount
+          ) {
+            continue;
+          }
+          const txHash = log.transactionHash.toLowerCase() as Hex;
+          const logIndex = Number(log.logIndex);
+          const alreadyClaimed = params.isReceiptAlreadyClaimed
+            ? await params.isReceiptAlreadyClaimed(txHash, logIndex)
+            : false;
+          if (alreadyClaimed) {
+            continue;
+          }
+          const logBlock = await client.getBlock({ blockNumber: log.blockNumber });
+          const blockTimestampSec = Number(logBlock.timestamp);
+          if (
+            blockTimestampSec >= quote.created_at_sec &&
+            blockTimestampSec <= maxAllowedTimestampSec
+          ) {
+            return {
+              outcome: "payment_found",
+              txHash,
+              logIndex,
+              blockNumber: Number(log.blockNumber),
+              blockTimestampSec
+            };
+          }
         }
       }
+    }
+
+    if (!windowClosed) {
+      return {
+        outcome: "still_pending",
+        reason: "Quote is still within its on-chain payment confirmation window."
+      };
     }
 
     return {
       outcome: "unpaid_verified",
-      reason: submittedTxReverted ? "reconciled_tx_reverted" : "reconciled_unpaid_onchain",
-      scannedToBlock: Number(toBlock)
+      reason: submittedTxReverted ? "reconciled_tx_reverted" : FINAL_UNPAID_RELEASE_REASON,
+      scannedToBlock: Number(scanEndBlock ?? latestBlock.number)
     };
   } catch (error) {
     return {

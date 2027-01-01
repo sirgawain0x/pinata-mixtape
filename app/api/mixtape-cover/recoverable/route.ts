@@ -31,7 +31,8 @@ export async function GET(request: Request) {
         config,
         nowSec,
         onlyWalletAddress: auth.walletAddress,
-        limit: 3
+        includeNonFinalReleasedForWallet: true,
+        limit: 5
       });
     } catch {
       // Best-effort discovery on refresh; never block listing existing recoverable jobs.

@@ -990,12 +990,59 @@ export async function releaseCoverQuoteReservation(params: {
   return result.changes === 1;
 }
 
+export async function listNonFinalReleasedQuotesForWallet(params: {
+  walletAddress: string;
+  chainId: number;
+  finalReason: string;
+  limit?: number;
+}): Promise<CoverQuoteRow[]> {
+  const limit = Math.max(1, Math.min(25, Math.floor(params.limit ?? 5)));
+  return sqlAll<CoverQuoteRow>(
+    `SELECT q.*
+       FROM mixtape_cover_quotes q
+      WHERE q.wallet_address = ?
+        AND q.chain_id = ?
+        AND q.submitted_tx_hash IS NULL
+        AND q.reservation_released_at IS NOT NULL
+        AND COALESCE(q.reservation_release_reason, '') != ?
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+        )
+      ORDER BY q.created_at DESC
+      LIMIT ?`,
+    [params.walletAddress.toLowerCase(), params.chainId, params.finalReason, limit]
+  );
+}
+
+export async function markReleasedQuoteReconciledFinal(params: {
+  quoteId: string;
+  reason: string;
+  nowMs?: number;
+}): Promise<boolean> {
+  const nowMs = params.nowMs ?? Date.now();
+  const reason = params.reason.trim().slice(0, 280) || "reconciled_window_closed_unpaid";
+  const result = await sqlRun(
+    `UPDATE mixtape_cover_quotes
+        SET reservation_released_at = COALESCE(reservation_released_at, ?),
+            reservation_release_reason = ?
+      WHERE quote_id = ?
+        AND submitted_tx_hash IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = mixtape_cover_quotes.quote_id
+        )`,
+    [nowMs, reason, params.quoteId]
+  );
+  return result.changes === 1;
+}
+
 export async function listPendingSubmittedQuotes(
   walletAddress: string,
   chainId: number,
-  nowSec = Math.floor(Date.now() / 1000),
-  graceSec = 3600
+  _nowSec = Math.floor(Date.now() / 1000),
+  _graceSec = 3600
 ): Promise<PendingSubmittedQuote[]> {
+  // Verified/submitted paid quotes stay recoverable even after the grace period
+  // until claimed into `mixtape_cover_jobs` or explicitly released as unpaid.
   const rows = await sqlAll<CoverQuoteRow>(
     `SELECT q.*
        FROM mixtape_cover_quotes q
@@ -1003,13 +1050,12 @@ export async function listPendingSubmittedQuotes(
         AND q.chain_id = ?
         AND q.submitted_tx_hash IS NOT NULL
         AND q.reservation_released_at IS NULL
-        AND (q.expires_at_sec + ?) >= ?
         AND NOT EXISTS (
           SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
         )
       ORDER BY q.submitted_at_sec DESC, q.created_at DESC
       LIMIT 5`,
-    [walletAddress.toLowerCase(), chainId, graceSec, nowSec]
+    [walletAddress.toLowerCase(), chainId]
   );
 
   return rows.map((row) => ({

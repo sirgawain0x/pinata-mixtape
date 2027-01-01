@@ -7,6 +7,7 @@ import type { Hex } from "viem";
 import { getLibsqlClient, useLibsql } from "../lib/db";
 import { BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID, type ResolvedCoverChainConfig } from "../lib/mixtape-cover/config";
 import {
+  FINAL_UNPAID_RELEASE_REASON,
   reconcileExpiredCoverQuoteOnChain,
   type MinimalReconciliationRpcClient
 } from "../lib/mixtape-cover/crtvai-verifier";
@@ -402,7 +403,7 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
     getChainId: async () => BASE_MAINNET_CHAIN_ID,
     getBlock: async (args) => {
       if (args?.blockNumber != null) {
-        const ts = opts.logTimestamps?.[args.blockNumber.toString()] ?? opts.latestTimestamp ?? BigInt(1_100);
+        const ts = opts.logTimestamps?.[args.blockNumber.toString()] ?? BigInt(1_100);
         return { number: args.blockNumber, hash: BLOCK_HASH, timestamp: ts };
       }
       return {
@@ -516,12 +517,12 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
   assert.ok(winningOther);
 
   // 3. Abandoned expired quote reconciliation:
-  // 3a. Within 60s settle buffer -> still_pending (must NOT release).
+  // 3a. Past 60s but still inside the 15-min (900s) grace window -> still_pending (must NOT release!).
   const bufRes = await reconcileExpiredCoverQuotes({
     config: baseConfig,
-    nowSec: 1400,
+    nowSec: 1420,
     onlyWalletAddress: WALLET_A,
-    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(1340) })
+    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(1420) })
   });
   assert.equal(bufRes.pending, 1);
   assert.equal(bufRes.released, 0);
@@ -529,23 +530,23 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
   // 3b. RPC failure -> inconclusive (fail-closed, must NOT release).
   const errRes = await reconcileExpiredCoverQuotes({
     config: baseConfig,
-    nowSec: 1500,
+    nowSec: 2300,
     onlyWalletAddress: WALLET_A,
     clientOverride: makeReconcileClient({
-      latestTimestamp: BigInt(1500),
+      latestTimestamp: BigInt(2300),
       throwGetLogs: new Error("RPC timeout")
     })
   });
   assert.equal(errRes.inconclusive, 1);
   assert.equal(errRes.released, 0);
 
-  // 3c. Missing txHash + matching unclaimed Transfer log -> recovered, NOT released!
+  // 3c. Missing txHash + late payment mined 10 min after expiry (inside 15-min grace) -> recovered, NOT released!
   const foundRes = await reconcileExpiredCoverQuotes({
     config: baseConfig,
-    nowSec: 1500,
+    nowSec: 2000,
     onlyWalletAddress: WALLET_A,
     clientOverride: makeReconcileClient({
-      latestTimestamp: BigInt(1500),
+      latestTimestamp: BigInt(2000),
       logs: [
         {
           address: TOKEN,
@@ -555,21 +556,22 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
           args: { from: WALLET_A, to: TREASURY, value: BigInt(1000) }
         }
       ],
-      logTimestamps: { "120": BigInt(1200) }
+      logTimestamps: { "120": BigInt(1900) }
     })
   });
   assert.equal(foundRes.recovered, 1);
   assert.equal(foundRes.released, 0);
-  const pendingA = await listPendingSubmittedQuotes(WALLET_A, BASE_MAINNET_CHAIN_ID, 1500, 3600);
+  // Verified/discovered paid quotes stay recoverable even days after grace period expires.
+  const pendingA = await listPendingSubmittedQuotes(WALLET_A, BASE_MAINNET_CHAIN_ID, 200_000, 3600);
   assert.equal(pendingA.length, 1);
   assert.equal(pendingA[0]!.txHash, TX_1);
 
-  // 3d. Releasing an abandoned unpaid quote past settle buffer frees slot for another wallet.
+  // 3d. Releasing an abandoned unpaid quote AFTER grace window closes frees slot for another wallet.
   const releasedOther = await reconcileExpiredCoverQuotes({
     config: baseConfig,
-    nowSec: 1500,
+    nowSec: 2300,
     onlyWalletAddress: winningOther.wallet_address,
-    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(1500), logs: [] })
+    clientOverride: makeReconcileClient({ latestTimestamp: BigInt(2300), logs: [] })
   });
   assert.equal(releasedOther.released, 1);
 
@@ -579,7 +581,7 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
     quote: { ...winningOther, submitted_tx_hash: null, submitted_at_sec: null },
     isReceiptAlreadyClaimed: async () => true,
     clientOverride: makeReconcileClient({
-      latestTimestamp: BigInt(1500),
+      latestTimestamp: BigInt(2300),
       logs: [
         {
           address: TOKEN,
@@ -593,6 +595,81 @@ test("libSQL/Turso: per-wallet quote reuse, abandoned quote reconciliation, conc
     })
   });
   assert.equal(skipCheck.outcome, "unpaid_verified");
+  if (skipCheck.outcome === "unpaid_verified") {
+    assert.equal(skipCheck.reason, FINAL_UNPAID_RELEASE_REASON);
+  }
+
+  // 3e. Old abandoned quote 200,000 blocks (~4.6 days, 10x past RECONCILE_MAX_SCAN_BLOCKS) later:
+  // binary search bounds log scan strictly to the payment window so it reconciles cleanly instead of stalling.
+  const qOldUnpaid = await createCoverQuote({
+    creatorId: 2, walletAddress: WALLET_B, chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: TOKEN, treasuryAddress: TREASURY, amountWei: "1000",
+    startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+  });
+  const scannedRanges: Array<{ from: bigint; to: bigint }> = [];
+  const makeMonotonicOldClient = (opts?: {
+    paidLog?: { txHash: Hex; logIndex: number; blockNumber: bigint };
+  }): MinimalReconciliationRpcClient => ({
+    getChainId: async () => BASE_MAINNET_CHAIN_ID,
+    getBlock: async (args) => {
+      const bn = args?.blockNumber ?? BigInt(200_100);
+      return {
+        number: bn,
+        hash: BLOCK_HASH,
+        timestamp: BigInt(1000) + (bn - BigInt(100)) * BigInt(2)
+      };
+    },
+    getTransactionReceipt: async () => {
+      throw new Error("TransactionReceiptNotFoundError: not found");
+    },
+    getLogs: async (args) => {
+      scannedRanges.push({ from: args.fromBlock, to: args.toBlock });
+      if (!opts?.paidLog) return [];
+      const b = opts.paidLog.blockNumber;
+      if (b >= args.fromBlock && b <= args.toBlock) {
+        return [
+          {
+            address: TOKEN,
+            transactionHash: opts.paidLog.txHash,
+            logIndex: opts.paidLog.logIndex,
+            blockNumber: b,
+            args: { from: WALLET_B, to: TREASURY, value: BigInt(1000) }
+          }
+        ];
+      }
+      return [];
+    }
+  });
+  const oldUnpaidCheck = await reconcileExpiredCoverQuoteOnChain({
+    config: baseConfig,
+    quote: qOldUnpaid,
+    clientOverride: makeMonotonicOldClient()
+  });
+  assert.equal(oldUnpaidCheck.outcome, "unpaid_verified");
+  if (oldUnpaidCheck.outcome === "unpaid_verified") {
+    assert.equal(oldUnpaidCheck.reason, FINAL_UNPAID_RELEASE_REASON);
+  }
+  assert.ok(scannedRanges.length >= 1);
+  // Max allowed ts = 1300 + 900 = 2200 -> block 700 (startBlock 100 + (2200-1000)/2).
+  assert.ok(scannedRanges.every((r) => r.to <= BigInt(700)));
+
+  // Legacy non-final released quote whose payment arrived during its grace window is still recovered 4.6 days later!
+  await releaseCoverQuoteReservation({ quoteId: qOldUnpaid.quote_id, reason: "reconciled_unpaid_onchain" });
+  const recoveredLegacy = await reconcileExpiredCoverQuotes({
+    config: baseConfig,
+    nowSec: 401_000,
+    onlyWalletAddress: WALLET_B,
+    includeNonFinalReleasedForWallet: true,
+    clientOverride: makeMonotonicOldClient({
+      paidLog: { txHash: TX_4, logIndex: 2, blockNumber: BigInt(400) }
+    })
+  });
+  assert.equal(recoveredLegacy.recovered, 1);
+  const pendingOldB = await listPendingSubmittedQuotes(WALLET_B, BASE_MAINNET_CHAIN_ID, 401_000, 3600);
+  assert.equal(pendingOldB.length, 1);
+  assert.equal(pendingOldB[0]!.txHash, TX_4);
+  // Clean up qOldUnpaid's discovered tx so step 4 assertions remain isolated.
+  await sqlRun("DELETE FROM mixtape_cover_quotes WHERE quote_id = ?", [qOldUnpaid.quote_id]);
 
   // 4. Late confirmation recovery EVEN WHEN maxPaidJobs=2 capacity is already reached + replay protection.
   const qFill1 = await createCoverQuote({

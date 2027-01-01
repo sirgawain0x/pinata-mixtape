@@ -39,6 +39,7 @@ import {
 } from "../lib/mixtape-cover/client-flow";
 import { normalizeMixCoverUrl, resolveMixCoverDisplayUrl } from "../lib/mixtape-cover/cover-url";
 import {
+  FINAL_UNPAID_RELEASE_REASON,
   fetchCoverQuoteChainState,
   fetchLiveDynamicCoverPriceWei,
   findMatchingCoverTransferLog,
@@ -1988,7 +1989,12 @@ test("SQLite: per-wallet quote reuse, on-chain reconciliation (incl. reverted tx
     };
     const revertedClient: MinimalReconciliationRpcClient = {
       getChainId: async () => BASE_MAINNET_CHAIN_ID,
-      getBlock: async () => ({ number: BigInt(150), hash: BLOCK_HASH, timestamp: BigInt(1500) }),
+      getBlock: async (args) => {
+        if (args?.blockNumber != null) {
+          return { number: args.blockNumber, hash: BLOCK_HASH, timestamp: BigInt(1500) };
+        }
+        return { number: BigInt(150), hash: BLOCK_HASH, timestamp: BigInt(5100) };
+      },
       getTransactionReceipt: async () =>
         ({
           status: "reverted",
@@ -2010,11 +2016,49 @@ test("SQLite: per-wallet quote reuse, on-chain reconciliation (incl. reverted tx
 
     const reconcileRun = await reconcileExpiredCoverQuotes({
       config: cfg,
-      nowSec: 1500,
+      nowSec: 5100,
       onlyWalletAddress: WALLET_A,
       clientOverride: revertedClient
     });
     assert.equal(reconcileRun.released, 1);
+
+    // 2b. Verify a non-final released unpaid quote gets upgraded to FINAL_UNPAID_RELEASE_REASON and skipped next run.
+    const qLegacy = await createCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`, treasuryAddress: TREASURY,
+      amountWei: "1000", startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300
+    });
+    await releaseCoverQuoteReservation({ quoteId: qLegacy.quote_id, reason: "reconciled_unpaid_onchain" });
+    const oldClient: MinimalReconciliationRpcClient = {
+      getChainId: async () => BASE_MAINNET_CHAIN_ID,
+      getBlock: async (args) => {
+        const bn = args?.blockNumber ?? BigInt(200_100);
+        return { number: bn, hash: BLOCK_HASH, timestamp: BigInt(1000) + (bn - BigInt(100)) * BigInt(2) };
+      },
+      getTransactionReceipt: async () => { throw new Error("TransactionReceiptNotFoundError: not found"); },
+      getLogs: async () => []
+    };
+    const finalizeRun = await reconcileExpiredCoverQuotes({
+      config: cfg,
+      nowSec: 401_000,
+      onlyWalletAddress: WALLET_A,
+      includeNonFinalReleasedForWallet: true,
+      clientOverride: oldClient
+    });
+    assert.equal(finalizeRun.checked, 1);
+    const finalizedRow = await sqlAll<{ reservation_release_reason: string }>(
+      "SELECT reservation_release_reason FROM mixtape_cover_quotes WHERE quote_id = ?",
+      [qLegacy.quote_id]
+    );
+    assert.equal(finalizedRow[0]?.reservation_release_reason, FINAL_UNPAID_RELEASE_REASON);
+    const secondFinalizeRun = await reconcileExpiredCoverQuotes({
+      config: cfg,
+      nowSec: 401_000,
+      onlyWalletAddress: WALLET_A,
+      includeNonFinalReleasedForWallet: true,
+      clientOverride: oldClient
+    });
+    assert.equal(secondFinalizeRun.checked, 0);
 
     // 3. After slot is freed, WALLET_B fills maxPaidJobs=1, yet WALLET_A late recovery still succeeds.
     const qB = await reserveAndCreateCoverQuote({
