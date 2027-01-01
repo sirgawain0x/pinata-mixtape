@@ -42,7 +42,9 @@ import {
   fetchCoverQuoteChainState,
   fetchLiveDynamicCoverPriceWei,
   findMatchingCoverTransferLog,
+  reconcileExpiredCoverQuoteOnChain,
   type MinimalQuoteRpcClient,
+  type MinimalReconciliationRpcClient,
   type VerifiableCoverQuote
 } from "../lib/mixtape-cover/crtvai-verifier";
 import {
@@ -60,6 +62,7 @@ import {
   reserveAndCreateCoverQuote,
   setCoverEmergencyOffInDb
 } from "../lib/mixtape-cover/db";
+import { reconcileExpiredCoverQuotes } from "../lib/mixtape-cover/reconcile";
 import {
   CoverProviderError,
   DEFAULT_GEMINI_COVER_MODEL,
@@ -1932,5 +1935,116 @@ test("dynamic USDC-denominated CRTVAI pricing: config resolution, bonding-curve 
       }),
       (err: unknown) => (err as { code?: string }).code === "INVALID_CURVE_QUOTE"
     );
+  });
+});
+
+test("SQLite: per-wallet quote reuse, on-chain reconciliation (incl. reverted tx), and over-capacity late confirmation recovery", async () => {
+  await withIsolatedDb(async () => {
+    process.env.MIXTAPE_COVER_ENABLED = "true";
+    process.env.MIXTAPE_COVER_MAINNET_ENABLED = "true";
+    process.env.MIXTAPE_COVER_CHAIN_ID = String(BASE_MAINNET_CHAIN_ID);
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TOKEN = CANONICAL_CRTVAI_MAINNET_TOKEN;
+    process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY = TREASURY;
+    process.env.MIXTAPE_COVER_PILOT_MODE = "false";
+    process.env.GEMINI_API_KEY = "test-key";
+    delete process.env.MIXTAPE_COVER_ALLOWED_WALLETS;
+    delete process.env.MIXTAPE_COVER_EMERGENCY_OFF;
+    const cfg = assertChainAllowed(BASE_MAINNET_CHAIN_ID);
+
+    // 1. Repeated requests from WALLET_A reuse the same active quote (1 slot).
+    const first = await reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`, treasuryAddress: TREASURY,
+      amountWei: "1000", startBlock: 100, createdAtSec: 1000, expiresAtSec: 1300,
+      maxPaidJobs: 1, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1050
+    });
+    const second = await reserveAndCreateCoverQuote({
+      creatorId: 1, walletAddress: WALLET_A, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`, treasuryAddress: TREASURY,
+      amountWei: "1000", startBlock: 110, createdAtSec: 1100, expiresAtSec: 1400,
+      maxPaidJobs: 1, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1100
+    });
+    assert.equal(first.outcome, "created");
+    assert.equal(second.outcome, "created");
+    if (first.outcome !== "created" || second.outcome !== "created") return;
+    assert.equal(first.quote.quote_id, second.quote.quote_id);
+    assert.equal(second.reused, true);
+    assert.equal((await sqlAll("SELECT * FROM mixtape_cover_quotes")).length, 1);
+
+    // 2. Reverted submitted tx releases with reconciled_tx_reverted once no other matching logs exist.
+    await recordQuoteSubmittedTx({
+      quoteId: first.quote.quote_id,
+      walletAddress: WALLET_A,
+      txHash: TX_1,
+      nowSec: 1200,
+      graceSec: 3600
+    });
+    const revertedQuote = {
+      ...first.quote,
+      submitted_tx_hash: TX_1.toLowerCase(),
+      submitted_at_sec: 1200
+    };
+    const revertedClient: MinimalReconciliationRpcClient = {
+      getChainId: async () => BASE_MAINNET_CHAIN_ID,
+      getBlock: async () => ({ number: BigInt(150), hash: BLOCK_HASH, timestamp: BigInt(1500) }),
+      getTransactionReceipt: async () =>
+        ({
+          status: "reverted",
+          blockNumber: BigInt(120),
+          blockHash: BLOCK_HASH,
+          logs: []
+        }) as unknown as TransactionReceipt,
+      getLogs: async () => []
+    };
+    const revertedCheck = await reconcileExpiredCoverQuoteOnChain({
+      config: cfg,
+      quote: revertedQuote,
+      clientOverride: revertedClient
+    });
+    assert.equal(revertedCheck.outcome, "unpaid_verified");
+    if (revertedCheck.outcome === "unpaid_verified") {
+      assert.equal(revertedCheck.reason, "reconciled_tx_reverted");
+    }
+
+    const reconcileRun = await reconcileExpiredCoverQuotes({
+      config: cfg,
+      nowSec: 1500,
+      onlyWalletAddress: WALLET_A,
+      clientOverride: revertedClient
+    });
+    assert.equal(reconcileRun.released, 1);
+
+    // 3. After slot is freed, WALLET_B fills maxPaidJobs=1, yet WALLET_A late recovery still succeeds.
+    const qB = await reserveAndCreateCoverQuote({
+      creatorId: 2, walletAddress: WALLET_B, chainId: BASE_MAINNET_CHAIN_ID,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`, treasuryAddress: TREASURY,
+      amountWei: "1000", startBlock: 150, createdAtSec: 1500, expiresAtSec: 1800,
+      maxPaidJobs: 1, maxGeminiCalls: 10,
+      confirmationGraceSec: 900, submittedConfirmationGraceSec: 3600, nowSec: 1500
+    });
+    assert.equal(qB.outcome, "created");
+    if (qB.outcome !== "created") return;
+    const claimB = await claimPaidCoverJob({
+      quote: qB.quote, txHash: TX_2, logIndex: 0, blockNumber: 155, blockTimeSec: 1550,
+      prompt: "B cover", title: "B", maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 1
+    });
+    assert.equal(claimB.outcome, "claimed");
+
+    const lateRecovery = await claimPaidCoverJob({
+      quote: first.quote, txHash: TX_3, logIndex: 1, blockNumber: 125, blockTimeSec: 1250,
+      prompt: "A late cover", title: "A",
+      maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 1, allowOverCapacityRecovery: true
+    });
+    assert.equal(lateRecovery.outcome, "claimed");
+
+    // Replaying TX_3 even with allowOverCapacityRecovery=true is rejected.
+    const replay = await claimPaidCoverJob({
+      quote: qB.quote, txHash: TX_3, logIndex: 1, blockNumber: 125, blockTimeSec: 1250,
+      prompt: "Replay", title: "R",
+      maxRetries: 3, maxUncertainTimeouts: 1, maxPaidJobs: 1, allowOverCapacityRecovery: true
+    });
+    assert.equal(replay.outcome, "conflict");
   });
 });

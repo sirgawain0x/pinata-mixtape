@@ -115,7 +115,7 @@ export type CoverPilotUsage = {
 };
 
 export type ReserveCoverQuoteResult =
-  | { outcome: "created"; quote: CoverQuoteRow }
+  | { outcome: "created"; quote: CoverQuoteRow; reused?: boolean }
   | {
       outcome: "blocked";
       status: 409 | 503;
@@ -459,6 +459,64 @@ export async function reserveAndCreateCoverQuote(input: {
             }
           }
 
+          const walletPending = await txGet<CoverQuoteRow>(
+            tx,
+            `SELECT q.*
+               FROM mixtape_cover_quotes q
+              WHERE q.wallet_address = ?
+                AND q.chain_id = ?
+                AND q.submitted_tx_hash IS NOT NULL
+                AND q.reservation_released_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                )
+              LIMIT 1`,
+            [wallet, input.chainId]
+          );
+          if (walletPending) {
+            await tx.rollback();
+            settled = true;
+            return {
+              outcome: "blocked",
+              status: 409,
+              code: "PILOT_PAYMENT_PENDING",
+              message:
+                "You already have a pending cover payment. Finish confirming it at 0 CRTVAI before starting a new quote."
+            };
+          }
+
+          const walletUnsubmitted = await txGet<CoverQuoteRow>(
+            tx,
+            `SELECT q.*
+               FROM mixtape_cover_quotes q
+              WHERE q.wallet_address = ?
+                AND q.chain_id = ?
+                AND q.token_address = ?
+                AND q.treasury_address = ?
+                AND q.submitted_tx_hash IS NULL
+                AND q.reservation_released_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                )
+              ORDER BY q.created_at DESC
+              LIMIT 1`,
+            [wallet, input.chainId, token, treasury]
+          );
+          if (walletUnsubmitted) {
+            await tx.rollback();
+            settled = true;
+            if (walletUnsubmitted.expires_at_sec > nowSec) {
+              return { outcome: "created", quote: walletUnsubmitted, reused: true };
+            }
+            return {
+              outcome: "blocked",
+              status: 409,
+              code: "PILOT_QUOTE_RESERVED",
+              message:
+                "Your previous cover quote is awaiting on-chain reconciliation. Please wait a moment and try again."
+            };
+          }
+
           if (checkPaid) {
             const paidRow = await txGet<{ cnt: number }>(
               tx,
@@ -561,7 +619,7 @@ export async function reserveAndCreateCoverQuote(input: {
           }
           await tx.commit();
           settled = true;
-          return { outcome: "created", quote: inserted };
+          return { outcome: "created", quote: inserted, reused: false };
         } finally {
           if (!settled) {
             await tx.rollback().catch(() => {});
@@ -586,6 +644,63 @@ export async function reserveAndCreateCoverQuote(input: {
             };
             return;
           }
+        }
+
+        const walletPending = db
+          .prepare(
+            `SELECT q.*
+               FROM mixtape_cover_quotes q
+              WHERE q.wallet_address = ?
+                AND q.chain_id = ?
+                AND q.submitted_tx_hash IS NOT NULL
+                AND q.reservation_released_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                )
+              LIMIT 1`
+          )
+          .get(wallet, input.chainId) as CoverQuoteRow | undefined;
+        if (walletPending) {
+          result = {
+            outcome: "blocked",
+            status: 409,
+            code: "PILOT_PAYMENT_PENDING",
+            message:
+              "You already have a pending cover payment. Finish confirming it at 0 CRTVAI before starting a new quote."
+          };
+          return;
+        }
+
+        const walletUnsubmitted = db
+          .prepare(
+            `SELECT q.*
+               FROM mixtape_cover_quotes q
+              WHERE q.wallet_address = ?
+                AND q.chain_id = ?
+                AND q.token_address = ?
+                AND q.treasury_address = ?
+                AND q.submitted_tx_hash IS NULL
+                AND q.reservation_released_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+                )
+              ORDER BY q.created_at DESC
+              LIMIT 1`
+          )
+          .get(wallet, input.chainId, token, treasury) as CoverQuoteRow | undefined;
+        if (walletUnsubmitted) {
+          if (walletUnsubmitted.expires_at_sec > nowSec) {
+            result = { outcome: "created", quote: walletUnsubmitted, reused: true };
+            return;
+          }
+          result = {
+            outcome: "blocked",
+            status: 409,
+            code: "PILOT_QUOTE_RESERVED",
+            message:
+              "Your previous cover quote is awaiting on-chain reconciliation. Please wait a moment and try again."
+          };
+          return;
         }
 
         if (checkPaid) {
@@ -675,7 +790,7 @@ export async function reserveAndCreateCoverQuote(input: {
           .prepare("SELECT * FROM mixtape_cover_quotes WHERE quote_id = ?")
           .get(quoteId) as CoverQuoteRow | undefined;
         if (!inserted) throw new Error("Failed to read reserved cover quote.");
-        result = { outcome: "created", quote: inserted };
+        result = { outcome: "created", quote: inserted, reused: false };
       });
       runTx.immediate();
       if (!result) throw new Error("Transaction completed without quote reservation outcome.");
@@ -708,6 +823,105 @@ export async function getCoverQuoteForWallet(
   return row ?? null;
 }
 
+export async function getActiveReusableCoverQuote(params: {
+  walletAddress: string;
+  chainId: number;
+  tokenAddress: string;
+  treasuryAddress: string;
+  nowSec?: number;
+}): Promise<CoverQuoteRow | null> {
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const row = await sqlGet<CoverQuoteRow>(
+    `SELECT q.*
+       FROM mixtape_cover_quotes q
+      WHERE q.wallet_address = ?
+        AND q.chain_id = ?
+        AND q.token_address = ?
+        AND q.treasury_address = ?
+        AND q.submitted_tx_hash IS NULL
+        AND q.reservation_released_at IS NULL
+        AND q.expires_at_sec > ?
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+        )
+      ORDER BY q.created_at DESC
+      LIMIT 1`,
+    [
+      params.walletAddress.toLowerCase(),
+      params.chainId,
+      params.tokenAddress.toLowerCase(),
+      params.treasuryAddress.toLowerCase(),
+      nowSec
+    ]
+  );
+  return row ?? null;
+}
+
+export async function listExpiredUnreleasedCoverQuotes(params: {
+  chainId: number;
+  nowSec: number;
+  priorityWalletAddress?: string;
+  onlyWalletAddress?: string;
+  limit?: number;
+}): Promise<CoverQuoteRow[]> {
+  const limit = Math.max(1, Math.min(25, Math.floor(params.limit ?? 5)));
+  const onlyWallet = params.onlyWalletAddress?.toLowerCase() ?? null;
+  const priorityWallet = params.priorityWalletAddress?.toLowerCase() ?? "";
+
+  if (onlyWallet) {
+    return sqlAll<CoverQuoteRow>(
+      `SELECT q.*
+         FROM mixtape_cover_quotes q
+        WHERE q.chain_id = ?
+          AND q.wallet_address = ?
+          AND q.reservation_released_at IS NULL
+          AND q.expires_at_sec <= ?
+          AND NOT EXISTS (
+            SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+          )
+        ORDER BY q.expires_at_sec ASC, q.created_at ASC
+        LIMIT ?`,
+      [params.chainId, onlyWallet, params.nowSec, limit]
+    );
+  }
+
+  return sqlAll<CoverQuoteRow>(
+    `SELECT q.*
+       FROM mixtape_cover_quotes q
+      WHERE q.chain_id = ?
+        AND q.reservation_released_at IS NULL
+        AND q.expires_at_sec <= ?
+        AND NOT EXISTS (
+          SELECT 1 FROM mixtape_cover_jobs j WHERE j.quote_id = q.quote_id
+        )
+      ORDER BY CASE WHEN q.wallet_address = ? THEN 0 ELSE 1 END,
+               q.expires_at_sec ASC,
+               q.created_at ASC
+      LIMIT ?`,
+    [params.chainId, params.nowSec, priorityWallet, limit]
+  );
+}
+
+export async function isPaymentReceiptAlreadyClaimed(
+  chainId: number,
+  txHash: string,
+  logIndex: number
+): Promise<boolean> {
+  const normalizedTx = txHash.toLowerCase();
+  const legacyOrderTxKey = `${normalizedTx}:${logIndex}`;
+  const [ledgerRow, orderRow] = await Promise.all([
+    sqlGet<{ feature: string }>(
+      "SELECT feature FROM paid_tx_receipts WHERE chain_id = ? AND tx_hash = ? AND log_index = ?",
+      [chainId, normalizedTx, logIndex]
+    ),
+    sqlGet<{ id: string }>(
+      "SELECT id FROM playlist_ai_orders WHERE LOWER(tx) = ?",
+      [legacyOrderTxKey]
+    )
+  ]);
+  return Boolean(ledgerRow || orderRow);
+}
+
 /**
  * Records a user-broadcast txHash (and optional prompt/title) so refreshes and
  * late confirmations stay recoverable without losing the paid transfer.
@@ -732,7 +946,9 @@ export async function recordQuoteSubmittedTx(params: {
         SET submitted_tx_hash = ?,
             submitted_at_sec = COALESCE(submitted_at_sec, ?),
             submitted_prompt = COALESCE(NULLIF(?, ''), submitted_prompt),
-            submitted_title = COALESCE(NULLIF(?, ''), submitted_title)
+            submitted_title = COALESCE(NULLIF(?, ''), submitted_title),
+            reservation_released_at = NULL,
+            reservation_release_reason = NULL
       WHERE quote_id = ?
         AND wallet_address = ?
         AND ? <= (expires_at_sec + ?)
@@ -833,6 +1049,7 @@ export async function claimPaidCoverJob(params: {
   maxRetries: number;
   maxUncertainTimeouts: number;
   maxPaidJobs?: number | null;
+  allowOverCapacityRecovery?: boolean;
   nowMs?: number;
 }): Promise<ClaimPaidJobResult> {
   const nowMs = params.nowMs ?? Date.now();
@@ -915,7 +1132,11 @@ export async function claimPaidCoverJob(params: {
             };
           }
 
-          if (typeof params.maxPaidJobs === "number" && params.maxPaidJobs > 0) {
+          if (
+            !params.allowOverCapacityRecovery &&
+            typeof params.maxPaidJobs === "number" &&
+            params.maxPaidJobs > 0
+          ) {
             const countRow = await txGet<{ cnt: number }>(
               tx,
               "SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?",
@@ -1069,7 +1290,11 @@ export async function claimPaidCoverJob(params: {
           return;
         }
 
-        if (typeof params.maxPaidJobs === "number" && params.maxPaidJobs > 0) {
+        if (
+          !params.allowOverCapacityRecovery &&
+          typeof params.maxPaidJobs === "number" &&
+          params.maxPaidJobs > 0
+        ) {
           const countRow = db
             .prepare("SELECT COUNT(*) AS cnt FROM mixtape_cover_jobs WHERE chain_id = ?")
             .get(params.quote.chain_id) as { cnt: number } | undefined;

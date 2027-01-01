@@ -1,5 +1,6 @@
 import { errorStatusAndPayload, resolveCoverCreator } from "../../../../lib/mixtape-cover/auth";
 import {
+  assertChainAllowed,
   assertCoverWalletAllowed,
   resolveActiveCoverChainId,
   SUBMITTED_CONFIRMATION_GRACE_SEC
@@ -10,6 +11,7 @@ import {
   listRecoverableCoverJobs,
   toCoverJobSummary
 } from "../../../../lib/mixtape-cover/db";
+import { reconcileExpiredCoverQuotes } from "../../../../lib/mixtape-cover/reconcile";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -22,6 +24,19 @@ export async function GET(request: Request) {
     assertCoverWalletAllowed(auth.walletAddress, chainId);
     const nowMs = Date.now();
     const nowSec = Math.floor(nowMs / 1000);
+
+    try {
+      const config = assertChainAllowed(chainId);
+      await reconcileExpiredCoverQuotes({
+        config,
+        nowSec,
+        onlyWalletAddress: auth.walletAddress,
+        limit: 3
+      });
+    } catch {
+      // Best-effort discovery on refresh; never block listing existing recoverable jobs.
+    }
+
     const [rows, pendingQuotes] = await Promise.all([
       listRecoverableCoverJobs(auth.walletAddress, chainId, nowMs),
       listPendingSubmittedQuotes(
