@@ -1,13 +1,17 @@
 import type { ResolvedCoverChainConfig } from "./config";
 import {
+  FINAL_UNPAID_RELEASE_REASON,
   reconcileExpiredCoverQuoteOnChain,
   type MinimalReconciliationRpcClient
 } from "./crtvai-verifier";
 import {
   isPaymentReceiptAlreadyClaimed,
   listExpiredUnreleasedCoverQuotes,
+  listNonFinalReleasedQuotesForWallet,
+  markReleasedQuoteReconciledFinal,
   recordQuoteSubmittedTx,
-  releaseCoverQuoteReservation
+  releaseCoverQuoteReservation,
+  type CoverQuoteRow
 } from "./db";
 
 export type ReconcileExpiredQuotesSummary = {
@@ -19,15 +23,17 @@ export type ReconcileExpiredQuotesSummary = {
 };
 
 /**
- * Reconciles expired, unreleased cover quotes against on-chain Base Transfer logs
- * before ever releasing a reservation slot. Any matching unclaimed payment is
- * persisted onto the quote so the user can recover it free without paying twice.
+ * Reconciles expired, unreleased cover quotes against their bounded on-chain
+ * payment window before ever releasing a reservation slot.
+ * Optionally re-checks previously released non-final quotes for a wallet on
+ * refresh so buyers who lost their transaction hash never miss recovery.
  */
 export async function reconcileExpiredCoverQuotes(params: {
   config: ResolvedCoverChainConfig;
   nowSec?: number;
   priorityWalletAddress?: string;
   onlyWalletAddress?: string;
+  includeNonFinalReleasedForWallet?: boolean;
   limit?: number;
   clientOverride?: MinimalReconciliationRpcClient;
   settleBufferSec?: number;
@@ -41,15 +47,35 @@ export async function reconcileExpiredCoverQuotes(params: {
     limit: params.limit
   });
 
+  const quotesToCheck = new Map<string, CoverQuoteRow>();
+  for (const quote of expiredQuotes) {
+    quotesToCheck.set(quote.quote_id, quote);
+  }
+
+  if (params.includeNonFinalReleasedForWallet && params.onlyWalletAddress) {
+    const nonFinalReleased = await listNonFinalReleasedQuotesForWallet({
+      walletAddress: params.onlyWalletAddress,
+      chainId: params.config.chainId,
+      finalReason: FINAL_UNPAID_RELEASE_REASON,
+      limit: params.limit
+    });
+    for (const quote of nonFinalReleased) {
+      if (!quotesToCheck.has(quote.quote_id)) {
+        quotesToCheck.set(quote.quote_id, quote);
+      }
+    }
+  }
+
   const summary: ReconcileExpiredQuotesSummary = {
-    checked: expiredQuotes.length,
+    checked: quotesToCheck.size,
     released: 0,
     recovered: 0,
     pending: 0,
     inconclusive: 0
   };
 
-  for (const quote of expiredQuotes) {
+  for (const quote of quotesToCheck.values()) {
+    const wasAlreadyReleased = quote.reservation_released_at !== null;
     const result = await reconcileExpiredCoverQuoteOnChain({
       config: params.config,
       quote,
@@ -69,11 +95,21 @@ export async function reconcileExpiredCoverQuotes(params: {
       });
       summary.recovered++;
     } else if (result.outcome === "unpaid_verified") {
-      const released = await releaseCoverQuoteReservation({
-        quoteId: quote.quote_id,
-        reason: result.reason
-      });
-      if (released) summary.released++;
+      if (wasAlreadyReleased) {
+        await markReleasedQuoteReconciledFinal({
+          quoteId: quote.quote_id,
+          reason:
+            result.reason === "reconciled_tx_reverted"
+              ? "reconciled_tx_reverted"
+              : FINAL_UNPAID_RELEASE_REASON
+        });
+      } else {
+        const released = await releaseCoverQuoteReservation({
+          quoteId: quote.quote_id,
+          reason: result.reason
+        });
+        if (released) summary.released++;
+      }
     } else if (result.outcome === "still_pending") {
       summary.pending++;
     } else {
