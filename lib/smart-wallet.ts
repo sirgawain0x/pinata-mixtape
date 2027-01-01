@@ -7,6 +7,7 @@ import { ALCHEMY_WALLET_PROXY_PATH, alchemyPolicyId, chain } from "./chain";
 
 export type SmartWalletAuthOptions = {
   accessToken?: string | null;
+  usePaymaster?: boolean;
 };
 
 export async function createAlchemySmartWalletClient(
@@ -22,11 +23,12 @@ export async function createAlchemySmartWalletClient(
       ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {})
     }
   });
+  const includePaymaster = Boolean(alchemyPolicyId) && options?.usePaymaster !== false;
   return createSmartWalletClient({
     signer: account as unknown as LocalAccount,
     transport,
     chain,
-    ...(alchemyPolicyId ? { paymaster: { policyId: alchemyPolicyId } } : {})
+    ...(includePaymaster ? { paymaster: { policyId: alchemyPolicyId } } : {})
   });
 }
 
