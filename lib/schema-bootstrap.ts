@@ -4,7 +4,7 @@
 import type { Client, ResultSet } from "@libsql/client";
 import { isTransientLibsqlError, type SqliteDb } from "./db";
 
-export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-30-v3-cover-pilot";
+export const SCHEMA_BOOTSTRAP_VERSION = "2026-12-31-v4-cover-reservation";
 
 const SCHEMA_META_DDL = `
   CREATE TABLE IF NOT EXISTS _schema_meta (
