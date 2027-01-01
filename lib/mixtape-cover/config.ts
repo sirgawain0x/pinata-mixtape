@@ -1,10 +1,12 @@
 import { getAddress, isAddress, zeroAddress, type Address } from "viem";
 import { base, baseSepolia } from "viem/chains";
 import { token as CANONICAL_CRTVAI_MAINNET_TOKEN } from "../crtvai";
-import type { CoverConfigResponse } from "./types";
+import type { CoverConfigResponse, CoverPricingMode } from "./types";
 
 export const BASE_SEPOLIA_CHAIN_ID = baseSepolia.id; // 84532
 export const BASE_MAINNET_CHAIN_ID = base.id; // 8453
+export const DEFAULT_MAINNET_PRICE_USDC_MICROS = 50_000; // $0.05 USDC (6 decimals)
+export const MAX_MAINNET_PRICE_USDC_MICROS = 100_000_000; // $100 USDC safety cap
 
 export const QUOTE_TTL_SEC = 300;
 export const CONFIRMATION_GRACE_SEC = 900;
@@ -42,7 +44,9 @@ export type ResolvedCoverChainConfig = {
   tokenSymbol: string;
   tokenDecimals: number;
   treasuryAddress: Address;
-  generatePriceWei: bigint;
+  pricingMode: CoverPricingMode;
+  priceUsdcMicros: number | null;
+  generatePriceWei: bigint | null;
   rpcUrls: string[];
   quoteTtlSeconds: number;
   confirmationGraceSec: number;
@@ -312,13 +316,48 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
     const treasuryAddress = parseAddress(
       process.env.MIXTAPE_COVER_CRTVAI_MAINNET_TREASURY || process.env.MIXTAPE_CRTVAI_TREASURY
     );
-    const generatePriceWei = parsePositiveWei(process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI);
-    if (!tokenAddress || !treasuryAddress || !generatePriceWei) {
+    if (!tokenAddress || !treasuryAddress) {
       throw new CoverConfigError(
         "Base Mainnet cover payment config is incomplete.",
         503,
         "MAINNET_CONFIG_INCOMPLETE"
       );
+    }
+    const rawUsdcMicros = process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS?.trim();
+    const rawStaticWei = process.env.MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_WEI?.trim();
+    let pricingMode: CoverPricingMode;
+    let priceUsdcMicros: number | null = null;
+    let generatePriceWei: bigint | null = null;
+
+    if (rawUsdcMicros) {
+      const parsedUsdcMicros = Number(rawUsdcMicros);
+      if (
+        !/^\d+$/.test(rawUsdcMicros) ||
+        !Number.isSafeInteger(parsedUsdcMicros) ||
+        parsedUsdcMicros <= 0 ||
+        parsedUsdcMicros > MAX_MAINNET_PRICE_USDC_MICROS
+      ) {
+        throw new CoverConfigError(
+          "Invalid MIXTAPE_COVER_CRTVAI_MAINNET_PRICE_USDC_MICROS configuration.",
+          500,
+          "INVALID_PAYMENT_CONFIG"
+        );
+      }
+      pricingMode = "dynamic_usdc";
+      priceUsdcMicros = parsedUsdcMicros;
+    } else if (rawStaticWei) {
+      generatePriceWei = parsePositiveWei(rawStaticWei);
+      if (!generatePriceWei) {
+        throw new CoverConfigError(
+          "Base Mainnet cover payment config is incomplete.",
+          503,
+          "MAINNET_CONFIG_INCOMPLETE"
+        );
+      }
+      pricingMode = "fixed_wei";
+    } else {
+      pricingMode = "dynamic_usdc";
+      priceUsdcMicros = DEFAULT_MAINNET_PRICE_USDC_MICROS;
     }
     if (tokenAddress.toLowerCase() !== CANONICAL_CRTVAI_MAINNET_TOKEN.toLowerCase()) {
       throw new CoverConfigError(
@@ -355,6 +394,8 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
       tokenSymbol: "CRTVAI",
       tokenDecimals,
       treasuryAddress,
+      pricingMode,
+      priceUsdcMicros,
       generatePriceWei,
       rpcUrls: rpcUrlsForChain(BASE_MAINNET_CHAIN_ID),
       quoteTtlSeconds: QUOTE_TTL_SEC,
@@ -409,6 +450,8 @@ export function assertChainAllowed(targetChainId: number): ResolvedCoverChainCon
       tokenSymbol: "CRTVAI",
       tokenDecimals,
       treasuryAddress,
+      pricingMode: "fixed_wei",
+      priceUsdcMicros: null,
       generatePriceWei,
       rpcUrls: rpcUrlsForChain(BASE_SEPOLIA_CHAIN_ID),
       quoteTtlSeconds: QUOTE_TTL_SEC,
@@ -504,6 +547,7 @@ export function getPublicCoverConfig(options?: {
   walletAddress?: string | null;
   emergencyOffInDb?: boolean;
   usage?: { paidJobsCount: number; geminiCallsCount: number };
+  dynamicPriceWei?: bigint | null;
 }): CoverConfigResponse {
   const targetChainId = resolveActiveCoverChainId();
   const mainnetEnabled = isCoverMainnetEnabled();
@@ -525,6 +569,7 @@ export function getPublicCoverConfig(options?: {
       tokenSymbol: "CRTVAI",
       tokenDecimals,
       treasuryAddress: null,
+      priceUsdcMicros: null,
       generatePriceWei: null,
       quoteTtlSeconds: QUOTE_TTL_SEC,
       minConfirmations
@@ -548,6 +593,7 @@ export function getPublicCoverConfig(options?: {
         tokenSymbol: "CRTVAI",
         tokenDecimals,
         treasuryAddress: null,
+        priceUsdcMicros: null,
         generatePriceWei: null,
         quoteTtlSeconds: QUOTE_TTL_SEC,
         minConfirmations,
@@ -576,7 +622,14 @@ export function getPublicCoverConfig(options?: {
       tokenSymbol: resolved.tokenSymbol,
       tokenDecimals: resolved.tokenDecimals,
       treasuryAddress: resolved.treasuryAddress,
-      generatePriceWei: String(resolved.generatePriceWei),
+      pricingMode: resolved.pricingMode,
+      priceUsdcMicros: resolved.priceUsdcMicros,
+      generatePriceWei:
+        resolved.generatePriceWei !== null
+          ? String(resolved.generatePriceWei)
+          : options?.dynamicPriceWei != null
+            ? String(options.dynamicPriceWei)
+            : null,
       quoteTtlSeconds: resolved.quoteTtlSeconds,
       minConfirmations: resolved.minConfirmations,
       pilotMode: resolved.pilotMode,
@@ -598,6 +651,7 @@ export function getPublicCoverConfig(options?: {
       tokenSymbol: "CRTVAI",
       tokenDecimals,
       treasuryAddress: null,
+      priceUsdcMicros: null,
       generatePriceWei: null,
       quoteTtlSeconds: QUOTE_TTL_SEC,
       minConfirmations
