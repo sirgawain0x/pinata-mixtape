@@ -299,8 +299,56 @@ export type SmartWalletCoverPaymentResult =
  * 4. Immediately writes & verifies `stage: "calls_submitted", callsId` AFTER `sendCalls`.
  * 5. On resume, skips `sendCalls` and calls `waitForCallsStatus({ id: callsId })` directly.
  */
+const PAYMASTER_SPONSORSHIP_ERROR_RE =
+  /sponsorship failed|erc20 capability is missing|policy\s+[^\s]+\s+is of type erc20/i;
+
+function collectErrorText(error: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== null && current !== undefined; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (typeof current === "string") {
+      parts.push(current);
+      break;
+    }
+    if (typeof current === "object") {
+      const rec = current as {
+        message?: unknown;
+        details?: unknown;
+        shortMessage?: unknown;
+        cause?: unknown;
+      };
+      if (typeof rec.message === "string") parts.push(rec.message);
+      if (typeof rec.details === "string") parts.push(rec.details);
+      if (typeof rec.shortMessage === "string") parts.push(rec.shortMessage);
+      current = rec.cause;
+    } else {
+      break;
+    }
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * Detects unambiguous pre-signing `wallet_prepareCalls` paymaster/sponsorship rejections
+ * (e.g., an ERC20-type Alchemy Gas Manager policy invoked without an `erc20` capability)
+ * so we can safely fall back to self-funded ETH gas with zero double-spend risk.
+ */
+export function isPaymasterSponsorshipPrepareError(error: unknown): boolean {
+  const text = collectErrorText(error);
+  if (!text) return false;
+  if (PAYMASTER_SPONSORSHIP_ERROR_RE.test(text)) return true;
+  return (
+    /wallet_preparecalls/i.test(text) &&
+    /paymasterservice|sponsorship/i.test(text)
+  );
+}
+
 export async function submitOrResumeSmartWalletCoverPayment(params: {
   client: SmartWalletCallsClient;
+  createFallbackClient?: () => Promise<SmartWalletCallsClient>;
   storage: StorageLike | null | undefined;
   walletAddress: `0x${string}`;
   paymasterPolicyId?: string;
@@ -315,7 +363,8 @@ export async function submitOrResumeSmartWalletCoverPayment(params: {
   onPendingChange?: (pending: PendingCoverPayment | null) => void;
 }): Promise<SmartWalletCoverPaymentResult> {
   const nowMs = params.nowMs ?? Date.now();
-  const account = await params.client.requestAccount({
+  let activeClient = params.client;
+  const account = await activeClient.requestAccount({
     creationHint: { accountType: "sma-b" }
   });
   if (account.address.toLowerCase() !== params.walletAddress.toLowerCase()) {
@@ -363,7 +412,7 @@ export async function submitOrResumeSmartWalletCoverPayment(params: {
 
     let callResult: { id: `0x${string}` };
     try {
-      callResult = await params.client.sendCalls({
+      callResult = await activeClient.sendCalls({
         account: params.quote.walletAddress,
         calls: [{ to: params.quote.tokenAddress, data: params.callData }],
         ...(params.paymasterPolicyId
@@ -371,11 +420,39 @@ export async function submitOrResumeSmartWalletCoverPayment(params: {
           : {})
       });
     } catch (error) {
-      if (isUserRejectedError(error)) {
-        clearPendingCoverPayment(params.storage, params.quote.walletAddress);
-        params.onPendingChange?.(null);
+      if (
+        params.paymasterPolicyId &&
+        params.createFallbackClient &&
+        isPaymasterSponsorshipPrepareError(error)
+      ) {
+        activeClient = await params.createFallbackClient();
+        const fallbackAccount = await activeClient.requestAccount({
+          creationHint: { accountType: "sma-b" }
+        });
+        if (fallbackAccount.address.toLowerCase() !== params.quote.walletAddress.toLowerCase()) {
+          throw new Error(
+            `Quoted wallet ${params.quote.walletAddress} is not connected. Reconnect or switch to your signed-in wallet before paying CRTVAI.`
+          );
+        }
+        try {
+          callResult = await activeClient.sendCalls({
+            account: params.quote.walletAddress,
+            calls: [{ to: params.quote.tokenAddress, data: params.callData }]
+          });
+        } catch (fallbackError) {
+          if (isUserRejectedError(fallbackError)) {
+            clearPendingCoverPayment(params.storage, params.quote.walletAddress);
+            params.onPendingChange?.(null);
+          }
+          throw fallbackError;
+        }
+      } else {
+        if (isUserRejectedError(error)) {
+          clearPendingCoverPayment(params.storage, params.quote.walletAddress);
+          params.onPendingChange?.(null);
+        }
+        throw error;
       }
-      throw error;
     }
 
     if (!callResult?.id || !CALLS_ID_RE.test(callResult.id)) {
@@ -397,7 +474,7 @@ export async function submitOrResumeSmartWalletCoverPayment(params: {
 
   let status: { status: string; receipts?: Array<{ transactionHash?: string }> };
   try {
-    status = await params.client.waitForCallsStatus({ id: currentPending.callsId! });
+    status = await activeClient.waitForCallsStatus({ id: currentPending.callsId! });
   } catch {
     return {
       outcome: "calls_pending",

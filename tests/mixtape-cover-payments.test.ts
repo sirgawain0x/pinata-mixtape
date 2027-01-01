@@ -27,6 +27,7 @@ import {
   CoverPendingPaymentError,
   CoverStorageUnavailableError,
   classifyGenerateResponse,
+  isPaymasterSponsorshipPrepareError,
   mergeRecoverablePendingPayment,
   pendingCoverStorageKey,
   readPendingCoverPayment,
@@ -1113,7 +1114,7 @@ test("private mainnet pilot: fail-closed allowlist, canonical CRTVAI token, 1-co
       creatorId: 1,
       walletAddress: WALLET_A,
       chainId: BASE_MAINNET_CHAIN_ID,
-      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 100,
@@ -1124,7 +1125,7 @@ test("private mainnet pilot: fail-closed allowlist, canonical CRTVAI token, 1-co
       creatorId: 1,
       walletAddress: WALLET_A,
       chainId: BASE_MAINNET_CHAIN_ID,
-      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 100,
@@ -1313,7 +1314,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
         creatorId: 1,
         walletAddress: WALLET_A,
         chainId: BASE_MAINNET_CHAIN_ID,
-        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
         treasuryAddress: TREASURY,
         amountWei: "1000000000000000000",
         startBlock: 100,
@@ -1329,7 +1330,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
         creatorId: 2,
         walletAddress: WALLET_B,
         chainId: BASE_MAINNET_CHAIN_ID,
-        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+        tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
         treasuryAddress: TREASURY,
         amountWei: "1000000000000000000",
         startBlock: 100,
@@ -1357,7 +1358,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       creatorId: 2,
       walletAddress: WALLET_B,
       chainId: BASE_MAINNET_CHAIN_ID,
-      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 130,
@@ -1390,7 +1391,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       creatorId: 2,
       walletAddress: WALLET_B,
       chainId: BASE_MAINNET_CHAIN_ID,
-      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 130,
@@ -1418,7 +1419,7 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
       creatorId: 1,
       walletAddress: WALLET_A,
       chainId: BASE_MAINNET_CHAIN_ID,
-      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN,
+      tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
       treasuryAddress: TREASURY,
       amountWei: "1000000000000000000",
       startBlock: 200,
@@ -1540,4 +1541,114 @@ test("review fixes: atomic pilot quote capacity reservation and pre-provider lea
     assert.equal(recovered.job?.status, "succeeded");
     assert.equal(recovered.job?.retryCount, 1);
   });
+});
+
+test("smart-wallet falls back to self-funded ETH only on unambiguous pre-signing paymaster rejections", async () => {
+  const CALLS_ID = `0x${"f".repeat(64)}` as Hex;
+  const CALL_DATA = "0xa9059cbb" as Hex;
+  const makeStorage = () => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+      removeItem: (k: string) => { map.delete(k); }
+    };
+  };
+  const quotePayload = {
+    quoteId: "q-paymaster-fallback",
+    walletAddress: WALLET_A,
+    chainId: BASE_MAINNET_CHAIN_ID,
+    tokenAddress: CANONICAL_CRTVAI_MAINNET_TOKEN as `0x${string}`,
+    treasuryAddress: TREASURY,
+    action: "generate" as const,
+    amountWei: "6127243936837653",
+    balanceWei: "1000000000000000000",
+    startBlock: 100,
+    createdAtSec: 1000,
+    expiresAtSec: 1300
+  };
+  const erc20PolicyError = new Error(
+    'Invalid parameters were provided to the RPC method. Request body: {"method":"wallet_prepareCalls"} Details: Sponsorship failed: Policy 1a0d6599-35dc-421c-9714-e9c75355bdc3 is of type ERC20, but erc20 capability is missing.'
+  );
+  assert.equal(isPaymasterSponsorshipPrepareError(erc20PolicyError), true);
+  assert.equal(isPaymasterSponsorshipPrepareError(new Error("Failed to fetch")), false);
+
+  // 1. ERC20 policy rejection triggers exactly 1 self-funded fallback call (with NO capabilities).
+  let fallbackCreated = 0;
+  let fallbackCapabilities: unknown = "unset";
+  let fallbackWaited = 0;
+  const fallbackClient: SmartWalletCallsClient = {
+    requestAccount: async () => ({ address: WALLET_A }),
+    sendCalls: async (args) => {
+      fallbackCapabilities = args.capabilities;
+      return { id: CALLS_ID };
+    },
+    waitForCallsStatus: async () => {
+      fallbackWaited++;
+      return { status: "success", receipts: [{ transactionHash: TX_5 }] };
+    }
+  };
+  const primaryClient: SmartWalletCallsClient = {
+    requestAccount: async () => ({ address: WALLET_A }),
+    sendCalls: async () => {
+      throw erc20PolicyError;
+    },
+    waitForCallsStatus: async () => {
+      throw new Error("Must wait on fallback client");
+    }
+  };
+
+  const storage1 = makeStorage();
+  const okResult = await submitOrResumeSmartWalletCoverPayment({
+    client: primaryClient,
+    createFallbackClient: async () => {
+      fallbackCreated++;
+      return fallbackClient;
+    },
+    storage: storage1,
+    walletAddress: WALLET_A,
+    paymasterPolicyId: "1a0d6599-35dc-421c-9714-e9c75355bdc3",
+    nowMs: 1100_000,
+    quote: quotePayload,
+    callData: CALL_DATA,
+    prompt: "Paymaster fallback test",
+    title: "Fallback"
+  });
+  assert.equal(fallbackCreated, 1);
+  assert.equal(fallbackCapabilities, undefined, "Fallback must omit paymaster capabilities");
+  assert.equal(fallbackWaited, 1);
+  assert.equal(okResult.outcome, "tx_ready");
+  if (okResult.outcome === "tx_ready") {
+    assert.equal(okResult.txHash, TX_5);
+  }
+
+  // 2. Ambiguous network error MUST NOT invoke fallback (avoids double-broadcast risk).
+  let networkFallbackCreated = 0;
+  const storage2 = makeStorage();
+  await assert.rejects(
+    submitOrResumeSmartWalletCoverPayment({
+      client: {
+        requestAccount: async () => ({ address: WALLET_A }),
+        sendCalls: async () => {
+          throw new Error("Failed to fetch");
+        },
+        waitForCallsStatus: async () => ({ status: "pending" })
+      },
+      createFallbackClient: async () => {
+        networkFallbackCreated++;
+        return fallbackClient;
+      },
+      storage: storage2,
+      walletAddress: WALLET_A,
+      paymasterPolicyId: "1a0d6599-35dc-421c-9714-e9c75355bdc3",
+      nowMs: 1100_000,
+      quote: quotePayload,
+      callData: CALL_DATA,
+      prompt: "Ambiguous error test",
+      title: "Ambiguous"
+    }),
+    /Failed to fetch/
+  );
+  assert.equal(networkFallbackCreated, 0);
+  assert.equal(readPendingCoverPayment(storage2, WALLET_A)?.stage, "initiating");
 });

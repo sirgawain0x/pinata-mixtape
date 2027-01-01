@@ -535,12 +535,18 @@ export default function MixtapeCoverStudio({
         setStatusMessage(
           `Confirm ${formatToken(quoteData.amountWei, config.tokenDecimals)} ${config.tokenSymbol} transfer in your wallet…`
         );
+        const accessToken = await getAccessToken().catch(() => null);
         const smartClient = (await createAlchemySmartWalletClient(signer, {
-          accessToken: await getAccessToken().catch(() => null)
+          accessToken
         })) as unknown as SmartWalletCallsClient;
 
         const result = await submitOrResumeSmartWalletCoverPayment({
           client: smartClient,
+          createFallbackClient: async () =>
+            (await createAlchemySmartWalletClient(signer, {
+              accessToken,
+              usePaymaster: false
+            })) as unknown as SmartWalletCallsClient,
           storage,
           walletAddress: quoteData.walletAddress,
           paymasterPolicyId: alchemyPolicyId,
