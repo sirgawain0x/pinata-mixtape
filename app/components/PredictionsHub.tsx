@@ -40,6 +40,7 @@ import { MixtapeMark } from "./MixtapeIcons";
 
 type Props = {
   initialMarkets: PredictionMarketSummary[];
+  initialMarketsAvailable: boolean;
   initialCreator: { address: string } | null;
 };
 
@@ -74,12 +75,13 @@ function defaultDeadlineLocalInput(hoursAhead = 4): string {
   return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`;
 }
 
-export default function PredictionsHub({ initialMarkets, initialCreator }: Props) {
+export default function PredictionsHub({ initialMarkets, initialMarketsAvailable, initialCreator }: Props) {
   const router = useRouter();
   const { authenticated, login, getAccessToken } = usePrivy();
   const { wallets } = useWallets();
 
   const [markets, setMarkets] = useState<PredictionMarketSummary[]>(initialMarkets);
+  const [marketsAvailable, setMarketsAvailable] = useState(initialMarketsAvailable);
   const [refreshing, setRefreshing] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [search, setSearch] = useState("");
@@ -152,8 +154,12 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
       const res = await fetch("/app/api/predictions?limit=40", { cache: "no-store" });
       if (res.ok) {
         const data = (await res.json()) as { markets?: PredictionMarketSummary[] };
-        if (Array.isArray(data.markets)) setMarkets(data.markets);
+        if (Array.isArray(data.markets)) { setMarkets(data.markets); setMarketsAvailable(true); }
+      } else {
+        setMarketsAvailable(false);
       }
+    } catch {
+      setMarketsAvailable(false);
     } finally {
       setRefreshing(false);
     }
@@ -602,6 +608,8 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
           </section>
         ) : null}
 
+        {!marketsAvailable ? <p className="mt-predict-note" role="status">Prediction feeds temporarily unavailable. Refresh to try again.</p> : null}
+
         <section className="mt-predict-controls" aria-label="Filter predictions">
           <input
             type="search"
@@ -640,7 +648,7 @@ export default function PredictionsHub({ initialMarkets, initialCreator }: Props
           </form>
         </section>
 
-        {filteredMarkets.length === 0 ? (
+        {!marketsAvailable && filteredMarkets.length === 0 ? null : filteredMarkets.length === 0 ? (
           <div className="mt-empty mt-predict-empty">
             <h3>No Base USDC predictions found yet.</h3>
             <p>

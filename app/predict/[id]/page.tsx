@@ -16,7 +16,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   if (!/^0x[a-fA-F0-9]{64}$/.test(id)) {
     return { title: "Prediction Not Found" };
   }
-  const { market } = await getUsdcPredictionDetail(id as Hex);
+  const { market } = await getUsdcPredictionDetail(id as Hex, { includeAnswers: false });
   return {
     title: market ? market.title : "Prediction Market",
     description: market
@@ -31,11 +31,14 @@ export default async function PredictionDetailPage({ params }: Props) {
     notFound();
   }
 
-  const [creator, { market, answers }] = await Promise.all([
+  const [creator, { market, answers, available, historyComplete }] = await Promise.all([
     getCurrentCreator(),
     getUsdcPredictionDetail(id as Hex),
   ]);
 
+  if (!available) {
+    return <main className="mt-page"><p role="status">Prediction data temporarily unavailable. Please try refreshing later.</p></main>;
+  }
   if (!market) {
     notFound();
   }
@@ -44,6 +47,7 @@ export default async function PredictionDetailPage({ params }: Props) {
     <PredictionDetailClient
       initialMarket={market}
       initialAnswers={answers}
+      initialHistoryComplete={historyComplete}
       initialCreator={creator ? { address: creator.walletAddress } : null}
     />
   );
