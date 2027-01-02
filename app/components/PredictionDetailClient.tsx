@@ -28,18 +28,21 @@ import { MixtapeMark } from "./MixtapeIcons";
 type Props = {
   initialMarket: PredictionMarketSummary;
   initialAnswers: AnswerHistoryEntry[];
+  initialHistoryComplete: boolean;
   initialCreator: { address: string } | null;
 };
 
 export default function PredictionDetailClient({
   initialMarket,
   initialAnswers,
+  initialHistoryComplete,
   initialCreator,
 }: Props) {
   const { authenticated, login, getAccessToken } = usePrivy();
   const { wallets } = useWallets();
 
   const [market, setMarket] = useState<PredictionMarketSummary>(initialMarket);
+  const [historyComplete, setHistoryComplete] = useState(initialHistoryComplete);
   const [answers, setAnswers] = useState<AnswerHistoryEntry[]>(initialAnswers);
   const [selectedAnswer, setSelectedAnswer] = useState(
     initialMarket.type === "bool" ? "true" : "0",
@@ -78,14 +81,17 @@ export default function PredictionDetailClient({
   }, [requiredMin]);
 
   const refreshDetail = useCallback(async () => {
+    setHistoryComplete(false);
     const res = await fetch(`/app/api/predictions/${market.id}`, { cache: "no-store" });
     if (res.ok) {
       const data = (await res.json()) as {
         market?: PredictionMarketSummary;
         answers?: AnswerHistoryEntry[];
+        historyComplete?: boolean;
       };
       if (data.market) setMarket(data.market);
       if (Array.isArray(data.answers)) setAnswers(data.answers);
+      setHistoryComplete(data.historyComplete === true);
     }
   }, [market.id]);
 
@@ -184,6 +190,10 @@ export default function PredictionDetailClient({
   }
 
   async function handleClaimWinnings() {
+    if (!historyComplete || answers.length === 0) {
+      setErrorMessage("Complete answer history is unavailable; refresh before claiming.");
+      return;
+    }
     if (!authenticated || !signerWallet) {
       login();
       return;
@@ -442,7 +452,7 @@ export default function PredictionDetailClient({
               </p>
             ) : null}
             <div className="mt-predict-success-links">
-              {market.isFinalized && answers.length > 0 ? (
+              {market.isFinalized && historyComplete && answers.length > 0 ? (
                 <button
                   type="button"
                   className="mt-primary"
@@ -468,7 +478,9 @@ export default function PredictionDetailClient({
 
         <section className="mt-predict-card" aria-label="Answer history">
           <h2>Answer History ({answers.length})</h2>
-          {answers.length === 0 ? (
+          {!historyComplete ? (
+            <p className="mt-predict-note" role="status">Complete answer history unavailable. Refresh to try again.</p>
+          ) : answers.length === 0 ? (
             <p className="mt-predict-note">No answers bonded yet.</p>
           ) : (
             <ul className="mt-predict-history">

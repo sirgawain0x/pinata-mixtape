@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default async function PredictPage() {
-  const [creator, { markets }] = await Promise.all([
+  const [creator, { markets, available }] = await Promise.all([
     getCurrentCreator(),
     listUsdcPredictions({ limit: 40, onlyCanonicalArbitrator: true }),
   ]);
@@ -20,6 +20,7 @@ export default async function PredictPage() {
   return (
     <PredictionsHub
       initialMarkets={markets}
+      initialMarketsAvailable={available}
       initialCreator={creator ? { address: creator.walletAddress } : null}
     />
   );

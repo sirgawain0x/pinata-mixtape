@@ -14,7 +14,7 @@ export async function GET(request: Request) {
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 100) : 30;
   const scope = searchParams.get("scope") === "all" ? "all" : "creative";
 
-  const { markets, source } = await listUsdcPredictions({
+  const { markets, source, available } = await listUsdcPredictions({
     limit,
     onlyCanonicalArbitrator: scope === "creative",
   });
@@ -23,6 +23,7 @@ export async function GET(request: Request) {
     {
       markets,
       source,
+      available,
       contract: REALITY_USDC_ADDRESS,
       arbitrator: getRealityUsdcArbitrator(),
       bondTiers: USDC_BOND_TIERS.map(({ id, label, rangeLabel, minBondUsdc, description }) => ({
@@ -33,6 +34,6 @@ export async function GET(request: Request) {
         description,
       })),
     },
-    { headers: { "Cache-Control": "no-store" } },
+    { status: available ? 200 : 503, headers: { "Cache-Control": "no-store" } },
   );
 }

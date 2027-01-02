@@ -17,7 +17,10 @@ export async function GET(
     );
   }
 
-  const { market, answers } = await getUsdcPredictionDetail(trimmed as Hex);
+  const { market, answers, available, historyComplete } = await getUsdcPredictionDetail(trimmed as Hex);
+  if (!available) {
+    return Response.json({ error: "Prediction data temporarily unavailable." }, { status: 503 });
+  }
   if (!market) {
     return Response.json(
       { error: "Prediction market not found on Base USDC Reality.eth." },
@@ -26,7 +29,7 @@ export async function GET(
   }
 
   return Response.json(
-    { market, answers },
+    { market, answers, historyComplete },
     { headers: { "Cache-Control": "no-store" } },
   );
 }
