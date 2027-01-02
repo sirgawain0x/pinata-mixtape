@@ -167,3 +167,131 @@ test("actual list and detail endpoints keep every Alchemy log query within 8,000
   assert.equal((await indexedDetail.json()).historyComplete, true);
   assert.equal(ranges.length, 0, "valid indexed history avoids log scanning");
 });
+
+test("list route isolates per-market hydration failures while preserving 503 on total failure and detail errors", async (t) => {
+  const env = ["ALCHEMY_RPC_URL", "GRAPH_STUDIO_CREATIVE_PLATFORM_URL"] as const;
+  const saved = env.map((key) => process.env[key]);
+  t.after(() => env.forEach((key, index) => {
+    const value = saved[index];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }));
+  process.env.ALCHEMY_RPC_URL = "https://rpc.example/";
+  delete process.env.GRAPH_STUDIO_CREATIVE_PLATFORM_URL;
+
+  const id2 = ("0x" + "22".repeat(32)) as Hex;
+  const q2Text = "Will the second fixture complete?";
+  const contentHash2 = keccak256(encodePacked(["uint256", "uint32", "string"], [templateId, openingTs, q2Text]));
+  const nonIndexedQuestionInputs = questionEvent.inputs.filter((input) => !("indexed" in input && input.indexed));
+  const qlog2 = {
+    ...logBase(head - BigInt(10_000), nextTx),
+    topics: encodeEventTopics({ abi: [questionEvent], args: { question_id: id2, user: signer, content_hash: contentHash2 } }),
+    data: encodeAbiParameters(nonIndexedQuestionInputs, [templateId, q2Text, REALITY_KLEROS_USDC_ARBITRATOR, 86400, openingTs, BigInt(0), BigInt(openingTs)]),
+  };
+  const badMetaLog2 = {
+    ...qlog2,
+    data: encodeAbiParameters(nonIndexedQuestionInputs, [templateId, "Mismatched question text?", REALITY_KLEROS_USDC_ARBITRATOR, 86400, openingTs, BigInt(0), BigInt(openingTs)]),
+  };
+
+  let failId1 = false;
+  let failId2 = false;
+  let useBadMeta = false;
+  let logRequests = 0;
+
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    const target = url instanceof Request ? url.url : String(url);
+    const rpc = JSON.parse(String(init?.body ?? (url instanceof Request ? await url.text() : "")));
+    assert.equal(target, "https://rpc.example/");
+    if (rpc.method === "eth_blockNumber") {
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: toHex(head) });
+    }
+    if (rpc.method === "eth_call") {
+      const callData = String(rpc.params?.[0]?.data ?? "").toLowerCase();
+      const isSecond = callData.endsWith(id2.slice(2).toLowerCase());
+      if ((isSecond && failId2) || (!isSecond && failId1)) {
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32005, message: "Rate limited" } });
+      }
+      const result = encodeFunctionResult({
+        abi: REALITY_ERC20_ABI,
+        functionName: "questions",
+        result: [
+          isSecond ? contentHash2 : contentHash,
+          REALITY_KLEROS_USDC_ARBITRATOR,
+          openingTs,
+          86400,
+          openingTs + 86400,
+          false,
+          BigInt(0),
+          zeroHash,
+          zeroHash,
+          BigInt(0),
+          bond,
+        ],
+      });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+    }
+    assert.equal(rpc.method, "eth_getLogs");
+    logRequests += 1;
+    const params = rpc.params[0];
+    const begin = BigInt(params.fromBlock);
+    const end = BigInt(params.toBlock);
+    const candidates = [qlog, useBadMeta ? badMetaLog2 : qlog2];
+    const result = candidates.filter((l) => BigInt(l.blockNumber) >= begin && BigInt(l.blockNumber) <= end);
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+  });
+
+  const request = () => new Request("https://example.com/app/api/predictions");
+
+  // 1. Partial per-market questions RPC failure keeps the remaining market accessible (HTTP 200).
+  failId1 = false;
+  failId2 = true;
+  useBadMeta = false;
+  logRequests = 0;
+  const partialRpcRes = await listRoute(request());
+  assert.equal(partialRpcRes.status, 200);
+  const partialRpcBody = (await partialRpcRes.json()) as {
+    available: boolean;
+    source: string;
+    markets: Array<{ id: string }>;
+  };
+  assert.equal(partialRpcBody.available, true);
+  assert.equal(partialRpcBody.source, "rpc");
+  assert.deepEqual(partialRpcBody.markets.map((m) => m.id), [id]);
+
+  // 2. Malformed creation metadata on one market drops only that market without extra fallback scans.
+  failId1 = false;
+  failId2 = false;
+  useBadMeta = true;
+  logRequests = 0;
+  const badMetaRes = await listRoute(request());
+  assert.equal(badMetaRes.status, 200);
+  const badMetaBody = (await badMetaRes.json()) as {
+    available: boolean;
+    source: string;
+    markets: Array<{ id: string }>;
+  };
+  assert.equal(badMetaBody.available, true);
+  assert.equal(badMetaBody.source, "rpc");
+  assert.deepEqual(badMetaBody.markets.map((m) => m.id), [id]);
+  assert.equal(logRequests, 6);
+
+  // 3. Total per-market questions RPC failure returns HTTP 503 instead of a misleading empty list.
+  failId1 = true;
+  failId2 = true;
+  useBadMeta = false;
+  const totalFailRes = await listRoute(request());
+  assert.equal(totalFailRes.status, 503);
+  const totalFailBody = (await totalFailRes.json()) as {
+    available: boolean;
+    source: string;
+    markets: Array<{ id: string }>;
+  };
+  assert.equal(totalFailBody.available, false);
+  assert.equal(totalFailBody.source, "rpc");
+  assert.deepEqual(totalFailBody.markets, []);
+
+  // 4. Detail route still returns explicit HTTP 503 (not 404) when its questions read fails.
+  const detailFailRes = await detailRoute(request(), { params: Promise.resolve({ id: id2 }) });
+  assert.equal(detailFailRes.status, 503);
+});
+

@@ -346,7 +346,7 @@ export async function listUsdcPredictions(options?: {
       : logs;
 
     const recent = [...filteredLogs].reverse().slice(0, limit);
-    const hydrated = await Promise.all(
+    const settled = await Promise.allSettled(
       recent.map((log) =>
         log.args.question_id
           ? hydrateQuestionOnChain(client, log.args.question_id, {
@@ -357,8 +357,23 @@ export async function listUsdcPredictions(options?: {
           : Promise.resolve(null),
       ),
     );
+    const markets: PredictionMarketSummary[] = [];
+    let hydratedOrVerified = 0;
+    let failedCount = 0;
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i]!;
+      if (outcome.status === "fulfilled") {
+        if (recent[i]?.args.question_id) hydratedOrVerified += 1;
+        if (outcome.value !== null) markets.push(outcome.value);
+      } else {
+        failedCount += 1;
+      }
+    }
+    if (failedCount > 0 && hydratedOrVerified === 0) {
+      return { markets: [], source: "rpc", available: false };
+    }
     return {
-      markets: hydrated.filter((m): m is PredictionMarketSummary => m !== null),
+      markets,
       source: "rpc",
       available: true,
     };
